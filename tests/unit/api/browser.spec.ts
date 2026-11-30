@@ -16,6 +16,34 @@ function makePage() {
 }
 
 test.group('browser lifecycle', () => {
+  test('关闭图片加载时会在请求层中断图片流量', async ({ assert }) => {
+    const manager = new UseBrowser({ website: 'unit-test' })
+    let aborted = 0
+    let continued = 0
+    const request = {
+      resourceType: () => 'image',
+      url: () => 'https://example.test/cover.jpg',
+      abort: async () => {
+        aborted++
+      },
+      continue: async () => {
+        continued++
+      },
+    }
+
+    manager.set_image_loading_enabled(false)
+    await (manager as any).handleRequest({}, request)
+
+    assert.equal(aborted, 1)
+    assert.equal(continued, 0)
+
+    manager.set_image_loading_enabled(true)
+    await (manager as any).handleRequest({}, request)
+
+    assert.equal(aborted, 1)
+    assert.equal(continued, 1)
+  })
+
   test('close 会在等待 Chromium 退出前清空浏览器引用', async ({ assert }) => {
     const manager = new UseBrowser({ website: 'unit-test' })
     let releaseClose!: () => void

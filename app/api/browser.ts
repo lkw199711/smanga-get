@@ -164,6 +164,7 @@ class UseBrowser {
   private bufferBytes = 0
   private bufferOrder: string[] = []
   private launchPromise: Promise<void> | null = null
+  private imageLoadingEnabled = true
   website = ''
 
   constructor(options: BrowserOptions = defaultParams) {
@@ -381,6 +382,12 @@ class UseBrowser {
     this.image403Count = 0
   }
 
+  /** 临时控制页面图片请求；登录/网络探测只读取 HTML 时可关闭以节省流量。 */
+  set_image_loading_enabled(enabled: boolean) {
+    this.imageLoadingEnabled = enabled
+    if (!enabled) this.clear_buffs()
+  }
+
   /**
    * 取出并移除已捕获的图片响应，同时维护缓存容量计数。
    * 调用方保存图片后即可释放这份内存，避免长章节持续占用 buffer。
@@ -478,8 +485,9 @@ class UseBrowser {
     const resourceType = request.resourceType()
     const url = request.url()
     const shouldAbort =
-      (resourceType === 'script' || resourceType === 'ping') &&
-      adDomains.some((domain) => url.includes(domain))
+      (resourceType === 'image' && !this.imageLoadingEnabled) ||
+      ((resourceType === 'script' || resourceType === 'ping') &&
+        adDomains.some((domain) => url.includes(domain)))
 
     if (shouldAbort) {
       await request.abort().catch(() => {})

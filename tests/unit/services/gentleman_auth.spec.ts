@@ -1,7 +1,16 @@
 import { test } from '@japa/runner'
-import { inspectGentlemanAccessPage } from '#services/gentleman-auth'
+import {
+  inspectGentlemanAccessPage,
+  probeGentlemanAccess,
+  recordGentlemanChapterDownloads,
+  resetGentlemanAccessProbeDecision,
+  takeGentlemanAccessProbeDecision,
+} from '#services/gentleman-auth'
 
-test.group('Gentleman auth probe', () => {
+test.group('Gentleman auth probe', (group) => {
+  group.each.setup(() => resetGentlemanAccessProbeDecision())
+  group.each.teardown(() => resetGentlemanAccessProbeDecision())
+
   test('匿名韩漫拦截页判定为需要登录', ({ assert }) => {
     const result = inspectGentlemanAccessPage(`
       <html><body>
@@ -39,5 +48,49 @@ test.group('Gentleman auth probe', () => {
     })
 
     assert.equal(result.state, 'unexpected')
+  })
+
+  test('登录检查页不加载图片并在结束后恢复图片模式', async ({ assert }) => {
+    const imageLoadingStates: boolean[] = []
+    let clearCount = 0
+    let closeCount = 0
+    const page = {
+      goto: async () => ({ status: () => 200 }),
+      content: async () => `
+        <div class="gallary_wrap">
+          <a href="/photos-index-aid-1.html">作品</a>
+        </div>
+      `,
+      title: async () => '韩漫列表',
+      url: () => 'https://www.wnacg.ru/albums-index-cate-38.html',
+      close: async () => {
+        closeCount++
+      },
+    }
+    const browser = {
+      set_image_loading_enabled: (enabled: boolean) => imageLoadingStates.push(enabled),
+      new_page: async () => page,
+      clear_buffs: () => {
+        clearCount++
+      },
+    }
+
+    const result = await probeGentlemanAccess(browser as any)
+
+    assert.equal(result.state, 'authenticated')
+    assert.deepEqual(imageLoadingStates, [false, true])
+    assert.equal(clearCount, 1)
+    assert.equal(closeCount, 1)
+  })
+
+  test('上一部未下载章节时仅跳过下一部漫画的一次检查', ({ assert }) => {
+    assert.isTrue(takeGentlemanAccessProbeDecision())
+
+    recordGentlemanChapterDownloads(0)
+    assert.isFalse(takeGentlemanAccessProbeDecision())
+    assert.isTrue(takeGentlemanAccessProbeDecision())
+
+    recordGentlemanChapterDownloads(2)
+    assert.isTrue(takeGentlemanAccessProbeDecision())
   })
 })

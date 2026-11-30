@@ -18,6 +18,7 @@ import Toomics from '#services/toomics'
 import ToomicsAll from '#services/toomics-all'
 import ToomicsDayUpdate from '#services/toomics-update'
 import ToZip from '#services/tozip'
+import { resetGentlemanAccessProbeDecision } from '#services/gentleman-auth'
 import {
   captureErrorSnapshot,
   dataRoot,
@@ -362,6 +363,9 @@ async function closeBrowser(name: string, browserManager: { close(): Promise<voi
 }
 
 export async function close_all_browsers() {
+  // 一个队列批次结束后不沿用“上一部无更新”的免检查许可，避免下一批任务
+  // 在相隔较久后仍跳过首次登录/网络检查。
+  resetGentlemanAccessProbeDecision()
   await Promise.all([
     closeBrowser('toomics', toomicsBrowser),
     closeBrowser('bilibili', bilibiliBrowser),

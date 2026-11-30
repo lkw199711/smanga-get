@@ -12,6 +12,28 @@ export type GentlemanAccessResult = {
   reason: string
 }
 
+// Gentleman 任务由队列串行执行。若上一部漫画确认没有下载任何章节，下一部
+// 可以复用刚刚验证过的站点状态，省掉一次分类首页访问。该许可只消费一次：
+// 被跳过检查的任务若中途失败，后续任务仍会恢复登录检查。
+let skipNextAccessProbe = false
+
+/** 返回本部漫画是否需要访问分类首页，并消费上一次的免检查许可。 */
+export function takeGentlemanAccessProbeDecision(): boolean {
+  const shouldProbe = !skipNextAccessProbe
+  skipNextAccessProbe = false
+  return shouldProbe
+}
+
+/** 记录本部漫画的实际下载结果，供紧接着的下一部 Gentleman 漫画使用。 */
+export function recordGentlemanChapterDownloads(downloadedCount: number): void {
+  skipNextAccessProbe = downloadedCount === 0
+}
+
+/** 队列结束或测试隔离时清除跨漫画状态。 */
+export function resetGentlemanAccessProbeDecision(): void {
+  skipNextAccessProbe = false
+}
+
 /**
  * 根据韩漫分类页反馈判断登录态。
  *
@@ -75,10 +97,14 @@ export function inspectGentlemanAccessPage(
 
 /** 使用浏览器当前 Cookie 访问韩漫分类页并返回登录态。 */
 export async function probeGentlemanAccess(browser: UseBrowser): Promise<GentlemanAccessResult> {
-  const page = await browser.new_page()
-  if (!page) throw new Error('无法创建 Gentleman 登录检查页面')
+  // 登录检查只依赖 HTML 结构，禁用分类首页图片可显著减少重复检查的流量。
+  browser.set_image_loading_enabled(false)
+  let page: Awaited<ReturnType<UseBrowser['new_page']>> = null
 
   try {
+    page = await browser.new_page()
+    if (!page) throw new Error('无法创建 Gentleman 登录检查页面')
+
     const response = await page.goto(GENTLEMAN_AUTH_CHECK_URL, {
       waitUntil: 'networkidle2',
       timeout: 60 * 1000,
@@ -94,6 +120,8 @@ export async function probeGentlemanAccess(browser: UseBrowser): Promise<Gentlem
       url: page.url(),
     })
   } finally {
-    await page.close().catch(() => {})
+    await page?.close().catch(() => {})
+    browser.clear_buffs()
+    browser.set_image_loading_enabled(true)
   }
 }

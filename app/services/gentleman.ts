@@ -24,7 +24,11 @@ import {
 } from '#utils/index'
 import { tryIndexMangaMetaFile } from '#api/manga'
 import { gentlemanBrowser } from '#api/browser'
-import { probeGentlemanAccess } from '#services/gentleman-auth'
+import {
+  probeGentlemanAccess,
+  recordGentlemanChapterDownloads,
+  takeGentlemanAccessProbeDecision,
+} from '#services/gentleman-auth'
 
 /** 章节信息，贯穿解析→下载→整理全流程 */
 type ChapterInfo = {
@@ -138,9 +142,14 @@ export default class Gentleman {
     await this.ensureBrowser()
     if (!gentlemanBrowser.browser || !this.mangaUrl) return
 
-    // 当前 Gentleman 订阅均为韩漫。先用站点韩漫分类页验证 Cookie，避免匿名
-    // 搜索返回空结果时被错误地当成“没有更新”。
-    await this.ensureKoreanMangaAccess()
+    // 当前 Gentleman 订阅均为韩漫。通常先用韩漫分类页验证 Cookie，避免匿名
+    // 搜索返回空结果时被错误地当成“没有更新”。若上一部漫画没有下载章节，
+    // 则复用刚验证过的站点状态，当前漫画不再重复访问分类首页。
+    if (takeGentlemanAccessProbeDecision()) {
+      await this.ensureKoreanMangaAccess()
+    } else {
+      write_log(`[gentleman] ${this.mangaName} 上一部漫画无更新，跳过韩漫登录检查`)
+    }
 
     // Step 2: 解析漫画所有章节链接（支持分页加载）
     await this.get_chapters()
@@ -173,6 +182,10 @@ export default class Gentleman {
         this.mangaStatus = 'finished'
       }
     }
+
+    // 必须记录实际完成的下载数，而不是仅看线上章节差异；只有确实一章也未
+    // 下载时，紧接着的下一部 Gentleman 漫画才能跳过一次分类首页检查。
+    recordGentlemanChapterDownloads(downloadedCount)
 
     // Step 5: 提取封面并同步到归档目录
     await this.organize_meta_1()
