@@ -1,8 +1,15 @@
+import childProcess from 'node:child_process'
 import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import path from 'node:path'
+import { mock } from 'node:test'
+import sharp from 'sharp'
 import { test } from '@japa/runner'
 import Gentleman from '#services/gentleman'
 import { gentlemanBrowser } from '#api/browser'
+import { MangaTask } from '#api/task'
+import MangaResult from '#models/manga_result'
+import { PassThroughScheduler } from '#services/scheduler'
 import { getTestDataRoot } from '#tests/helpers/test_data_dir'
 import { assertGentlemanDownloadResult } from '#tests/helpers/download_assertions'
 import { get_config, set_config } from '#utils/index'
@@ -709,6 +716,204 @@ test.group('Gentleman image download', (group) => {
     const imageUrl = 'https://img5.qy0.ru/data/3840/66/76_02.jpg?verify=123--signature'
 
     assert.equal((service as any).get_image_file_name(imageUrl, 0), '76_02.jpg')
+  })
+
+  test('archives encoded, legacy and single-chapter pages and fills missing output files on retry', async ({
+    assert,
+  }) => {
+    const service = new Gentleman({ website: 'gentleman', id: 1, name: 'Archive Formats', url: '' })
+    const mangaDir = path.join(downloadPath, 'Archive Formats')
+    const archive = path.join(organizePath, 'Archive Formats')
+    const meta = path.join(archive, '.smanga')
+    const fixtures = [
+      '000000a.webp',
+      '001001a.webp',
+      '001002.PNG',
+      '001003_logo.webp',
+      'advert.gif',
+      'notes.txt',
+      'Archive Formats 76-77話/76_02.jpg',
+      'Archive Formats 76-77話/77_001.tiff',
+      'Archive Formats 78話/001.avif',
+      'Archive Formats 79話.downloading/79_01.jpg',
+      '.smanga/meta.json',
+    ]
+    for (const name of fixtures) {
+      const file = path.join(mangaDir, name)
+      fs.mkdirSync(path.dirname(file), { recursive: true })
+      fs.writeFileSync(file, name)
+    }
+    const cover = await sharp({
+      create: { width: 1, height: 1, channels: 3, background: 'red' },
+    }).webp().toBuffer()
+    fs.writeFileSync(path.join(mangaDir, '000a.webp'), cover)
+    fs.writeFileSync(path.join(mangaDir, '000b.jpg'), Buffer.from('second cover'))
+    fs.mkdirSync(path.join(archive, '001'), { recursive: true })
+    fs.writeFileSync(path.join(archive, '001', '001a.webp'), 'existing archive page')
+
+    await service.organize_files()
+    await service.organize_files()
+
+    assert.equal(fs.readFileSync(path.join(archive, '000', '000a.webp'), 'utf8'), '000000a.webp')
+    assert.equal(fs.readFileSync(path.join(archive, '001', '001a.webp'), 'utf8'), 'existing archive page')
+    assert.equal(fs.readFileSync(path.join(archive, '001', '002.PNG'), 'utf8'), '001002.PNG')
+    assert.isTrue(fs.existsSync(path.join(archive, '001', '003_logo.webp')))
+    assert.isTrue(fs.existsSync(path.join(archive, '76', '02.jpg')))
+    assert.isTrue(fs.existsSync(path.join(archive, '77', '001.tiff')))
+    assert.isTrue(fs.existsSync(path.join(archive, '78', '001.avif')))
+    assert.deepEqual(fs.readdirSync(path.join(archive, '_extras')), ['advert.gif'])
+    assert.isFalse(fs.existsSync(path.join(archive, '79')))
+    assert.equal((await sharp(path.join(meta, 'cover.jpg')).metadata()).format, 'jpeg')
+    assert.deepEqual(fs.readdirSync(meta).sort(), ['cover.jpg', 'cover2.jpg', 'meta.json'])
+    assert.deepEqual(fs.readFileSync(path.join(mangaDir, '000a.webp')), cover)
+  })
+
+  test('organizes prefixed volumes with continuous chapter numbers in a versioned archive', async ({
+    assert,
+  }) => {
+    const service = new Gentleman({ website: 'gentleman', id: 1, name: 'Collected', url: '' })
+    const mangaDir = path.join(downloadPath, 'Collected')
+    const archive = path.join(organizePath, 'Collected v2')
+    const source = path.join(mangaDir, 'Collected 0-4話 v2')
+    fs.mkdirSync(source, { recursive: true })
+    for (const name of ['1000001.jpg', '1001001.jpg', '1001002.jpg', '1002001.jpg', '2001001.jpg', '2002001.jpg']) {
+      fs.writeFileSync(path.join(source, name), name)
+    }
+
+    await service.organize_files()
+
+    for (const [chapter, name] of [
+      ['000', '1000001.jpg'],
+      ['001', '1001001.jpg'],
+      ['002', '1002001.jpg'],
+      ['003', '2001001.jpg'],
+      ['004', '2002001.jpg'],
+    ]) {
+      assert.equal(fs.readFileSync(path.join(archive, chapter, '001.jpg'), 'utf8'), name)
+    }
+    assert.equal(fs.readFileSync(path.join(archive, '.smanga', 'cover.jpg'), 'utf8'), '1001001.jpg')
+  })
+
+  test('keeps the service running after Gentleman archives downloads without Cookie setup', async ({
+    assert,
+  }) => {
+    const config = get_config()
+    const originalBrowser = gentlemanBrowser.browser
+    const exit = mock.method(process, 'exit', (): never => {
+      throw new Error('Unexpected process exit')
+    })
+    const shutdown = mock.method(childProcess, 'exec', (): never => {
+      throw new Error('Unexpected shutdown command')
+    })
+    syncBuiltinESMExports()
+
+    try {
+      set_config({
+        endAfterSetCookie: true,
+        shutdownAfterSetCookie: true,
+        gentleman: { ...config.gentleman, organize: true },
+      })
+      const task = {
+        website: 'gentleman',
+        id: 1,
+        name: 'Archive Lifecycle',
+        url: 'https://example.test',
+      }
+      const service = new Gentleman(task)
+      gentlemanBrowser.browser = { connected: true, async close() {} } as any
+      service.get_chapters = async () => []
+      ;(service as any).ensureKoreanMangaAccess = async () => {}
+      fs.writeFileSync(path.join(downloadPath, task.name, '001001.jpg'), 'original page')
+
+      let nextTaskRan = false
+      const nextService = {
+        async start() {
+          nextTaskRan = true
+        },
+      }
+      const queue = new MangaTask([task, { ...task, id: 2, name: 'Next task' }], (item) =>
+        item.id === task.id ? service : nextService
+      )
+      queue.scheduler = new PassThroughScheduler()
+      await queue.run()
+
+      assert.equal(exit.mock.callCount(), 0)
+      assert.equal(shutdown.mock.callCount(), 0)
+      assert.isTrue(nextTaskRan)
+      assert.isFalse(queue.running)
+      assert.isNull(gentlemanBrowser.browser)
+      assert.deepEqual(queue.get(), [])
+      assert.isTrue(get_config().endAfterSetCookie)
+      assert.isTrue(get_config().shutdownAfterSetCookie)
+      assert.equal(
+        fs.readFileSync(path.join(organizePath, task.name, '001', '001.jpg'), 'utf8'),
+        'original page'
+      )
+    } finally {
+      exit.mock.restore()
+      shutdown.mock.restore()
+      syncBuiltinESMExports()
+      gentlemanBrowser.browser = originalBrowser
+      set_config({
+        endAfterSetCookie: config.endAfterSetCookie,
+        shutdownAfterSetCookie: config.shutdownAfterSetCookie,
+      })
+    }
+  })
+
+  test('finishes archiving newly downloaded images before a corrupt index can reject the update', async ({
+    assert,
+  }) => {
+    const config = get_config('gentleman')
+    set_config({ gentleman: { ...config, organize: true } })
+    const name = 'Corrupt Index'
+    const task = { website: 'gentleman', id: 2, name, url: 'https://example.test' }
+    const service = new Gentleman(task)
+    const chapter = { name: `${name} 1-2話`, url: task.url, imageNum: 2, images: [] }
+    service.get_chapters = async () => {
+      Object.assign(service, { chapters: [chapter] })
+      return [chapter]
+    }
+    ;(service as any).ensureKoreanMangaAccess = async () => {}
+    const source = path.join(downloadPath, name, chapter.name)
+    let downloads = 0
+    ;(service as any).download_chapter_images = async () => {
+      downloads++
+      fs.mkdirSync(source)
+      fs.writeFileSync(path.join(source, '001001.jpg'), 'page one')
+      fs.writeFileSync(path.join(source, '002001.jpg'), 'page two')
+    }
+
+    const archive = path.join(organizePath, name)
+    let archivedBeforeIndex = false
+    const index = mock.method(MangaResult, 'updateOrCreate', async (): Promise<never> => {
+      archivedBeforeIndex =
+        fs.existsSync(path.join(archive, '001', '001.jpg')) &&
+        fs.existsSync(path.join(archive, '002', '001.jpg')) &&
+        fs.existsSync(path.join(archive, '.smanga', 'meta.json'))
+      throw Object.assign(new Error('database disk image is malformed'), { code: 'SQLITE_CORRUPT' })
+    })
+    const originalBrowser = gentlemanBrowser.browser
+    gentlemanBrowser.browser = { connected: true } as any
+    try {
+      await service.start()
+
+      assert.equal(index.mock.callCount(), 1)
+      assert.isTrue(archivedBeforeIndex)
+      const archiveMeta = JSON.parse(
+        fs.readFileSync(path.join(archive, '.smanga', 'meta.json'), 'utf8')
+      )
+      assert.equal(archiveMeta.chapters[0].imageNum, 2)
+      assert.equal(fs.readFileSync(path.join(source, '002001.jpg'), 'utf8'), 'page two')
+
+      await service.start()
+
+      assert.equal(downloads, 1)
+      assert.equal(index.mock.callCount(), 2)
+    } finally {
+      gentlemanBrowser.browser = originalBrowser
+      index.mock.restore()
+    }
   })
 
   test('accepts continuous image sequences in a merged chapter and ignores its cover', ({

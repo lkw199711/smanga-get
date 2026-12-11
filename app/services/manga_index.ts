@@ -431,13 +431,13 @@ function rowToItem(row: MangaResult): MangaResultItem {
 }
 
 async function createSchema() {
-  const schema = db.connection().schema
+  const connection = db.connection()
 
   // ── manga_results 表 ──
-  const hasMangaResults = await schema.hasTable(mangaResultsTable)
+  const hasMangaResults = await connection.schema.hasTable(mangaResultsTable)
   if (!hasMangaResults) {
     console.log(`[manga-index] creating table: ${mangaResultsTable}`)
-    await schema.createTable(mangaResultsTable, (table) => {
+    await connection.schema.createTable(mangaResultsTable, (table) => {
       table.increments('id')
       table.string('identity_key').notNullable().unique()
       table.string('website').notNullable().index()
@@ -465,10 +465,10 @@ async function createSchema() {
   }
 
   // ── manga_chapters 表 ──
-  const hasMangaChapters = await schema.hasTable(mangaChaptersTable)
+  const hasMangaChapters = await connection.schema.hasTable(mangaChaptersTable)
   if (!hasMangaChapters) {
     console.log(`[manga-index] creating table: ${mangaChaptersTable}`)
-    await schema.createTable(mangaChaptersTable, (table) => {
+    await connection.schema.createTable(mangaChaptersTable, (table) => {
       table.increments('id')
       table
         .integer('manga_result_id')
@@ -625,6 +625,13 @@ export async function tryIndexMangaMetaFile(metaFile: string, source: MangaIndex
   try {
     return await indexMangaMetaFile(metaFile, source)
   } catch (error) {
+    const code = isRecord(error) ? error.code : undefined
+    if (typeof code === 'string' && (code.startsWith('SQLITE_CORRUPT') || code === 'SQLITE_NOTADB')) {
+      console.warn(
+        `[manga-index] SQLite 索引库损坏 (${code})，本次索引已跳过。元数据仍保存在 ${metaFile}`
+      )
+      return null
+    }
     const message = error instanceof Error ? error.message : String(error)
     console.warn(`[manga-index] index failed: ${metaFile} ${message}`)
     return null

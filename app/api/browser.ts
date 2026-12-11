@@ -34,6 +34,12 @@ const cookieFallbacks: Record<string, CookieFallback> = {
   'toomics-en': { domain: '.toomics.com', env: 'TOOMICS_COOKIE' },
 }
 
+let cookieSavesForShutdown = 0
+
+export function getCookieSavesForShutdown(): number {
+  return cookieSavesForShutdown
+}
+
 // 这些广告/追踪域名经常让页面保持忙碌，导致 networkidle 等待不稳定。
 const adDomains = [
   'magsrv.com',
@@ -306,7 +312,10 @@ class UseBrowser {
     fs.writeFileSync(this.cookieFile, JSON.stringify(cookies, null, 2), 'utf-8')
     console.log('cookie updated', new Date().toLocaleString())
 
-    if (runEndApp) end_app()
+    if (runEndApp) {
+      cookieSavesForShutdown++
+      end_app()
+    }
   }
 
   // 打开可见浏览器窗口，用于手动登录或验证流程。

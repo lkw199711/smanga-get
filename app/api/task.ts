@@ -5,6 +5,7 @@ import type { runningTaskType, subsribeType, taskProgressType, taskType } from '
 import {
   bilibiliBrowser,
   gentlemanBrowser,
+  getCookieSavesForShutdown,
   omegascansBrowser,
   toomicsBrowser,
   toomicsBrowserNoUser,
@@ -22,7 +23,6 @@ import { resetGentlemanAccessProbeDecision } from '#services/gentleman-auth'
 import {
   captureErrorSnapshot,
   dataRoot,
-  end_app,
   get_config,
   isTaskAbortError,
   isTaskPauseError,
@@ -697,6 +697,7 @@ export class MangaTask extends Task {
   async run() {
     if (this.running) return
 
+    const initialCookieSaves = getCookieSavesForShutdown()
     this.running = true
 
     try {
@@ -704,7 +705,7 @@ export class MangaTask extends Task {
         const task = this.tasks.shift()
 
         if (!task) {
-          const queueFinished = await this.finishQueue()
+          const queueFinished = await this.finishQueue(initialCookieSaves)
           if (queueFinished) return
           continue
         }
@@ -736,7 +737,7 @@ export class MangaTask extends Task {
     return true
   }
 
-  private async finishQueue(): Promise<boolean> {
+  private async finishQueue(initialCookieSaves: number): Promise<boolean> {
     write_log('[MangaTask] 所有任务执行完毕')
     await close_all_browsers()
 
@@ -748,7 +749,8 @@ export class MangaTask extends Task {
     }
 
     this.clearCurrentTask()
-    this.shutdownSafely()
+    // 只有本批次实际完成过允许触发一次性操作的 Cookie 保存时，才检查关机开关。
+    if (getCookieSavesForShutdown() > initialCookieSaves) this.shutdownSafely()
     return true
   }
 
@@ -825,7 +827,6 @@ export class MangaTask extends Task {
     } finally {
       if (shouldRunCleanup) {
         await this.afterTaskSafely(task, result === 'success')
-        this.endAppSafely()
       }
     }
   }
@@ -857,14 +858,6 @@ export class MangaTask extends Task {
     await this.scheduler.afterTask(task, success).catch((error) => {
       write_log(`[MangaTask] 调度器 afterTask 执行失败: ${getErrorMessage(error)}`)
     })
-  }
-
-  private endAppSafely() {
-    try {
-      end_app()
-    } catch (error) {
-      write_log(`[MangaTask] end_app 执行失败: ${getErrorMessage(error)}`)
-    }
   }
 
   private shutdownSafely() {

@@ -314,9 +314,16 @@ function ensure_data_dir() {
   }
 }
 
+function isOneShotEnabled(value: unknown): boolean {
+  return (
+    value === true ||
+    value === 1 ||
+    (typeof value === 'string' && ['true', '1', 'yes', 'on'].includes(value.trim().toLowerCase()))
+  )
+}
+
 export function end_app() {
-  const config = get_config()
-  if (config.endAfterSetCookie) {
+  if (isOneShotEnabled(get_config()?.endAfterSetCookie)) {
     set_config({ endAfterSetCookie: false })
     console.log('程序结束')
     process.exit(0)
@@ -324,8 +331,7 @@ export function end_app() {
 }
 
 export function shut_down() {
-  const config = get_config()
-  if (config.shutdownAfterSetCookie) {
+  if (isOneShotEnabled(get_config()?.shutdownAfterSetCookie)) {
     set_config({ shutdownAfterSetCookie: false })
     console.log('关闭计算机')
     // 关机命令

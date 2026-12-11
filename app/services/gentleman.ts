@@ -16,7 +16,6 @@ import { subscribe_remove } from '#api/subsribe'
 import path from 'path'
 import {
   copy_folder,
-  end_app,
   get_config,
   write_log,
   make_can_be_floder,
@@ -29,6 +28,11 @@ import {
   recordGentlemanChapterDownloads,
   takeGentlemanAccessProbeDecision,
 } from '#services/gentleman-auth'
+import {
+  isGentlemanNamedCover,
+  organizeGentlemanImages,
+  readGentlemanCoverJpeg,
+} from '#services/gentleman-organize'
 
 /** 章节信息，贯穿解析→下载→整理全流程 */
 type ChapterInfo = {
@@ -187,17 +191,28 @@ export default class Gentleman {
     // 下载时，紧接着的下一部 Gentleman 漫画才能跳过一次分类首页检查。
     recordGentlemanChapterDownloads(downloadedCount)
 
-    // Step 5: 提取封面并同步到归档目录
+    // Step 5: 保存本地封面和元数据，供整理阶段一并复制
     await this.organize_meta_1()
+    const metaFile =
+      downloadedCount > 0
+        ? this.write_meta(downloadedChapters)
+        : path.join(this.metaPath, 'meta.json')
 
-    // Step 5.5: 仅当有实际章节下载时才写入记录表（只记录已下载章节）
-    if (downloadedCount > 0) {
-      await this.index_meta(downloadedChapters)
+    // Step 6: 先完成文件归档，再尝试更新独立的 SQLite 索引。
+    if (this.config.organize) {
+      write_log(`[gentleman] ${this.mangaName} 正在整理已下载图片`)
+      this.onProgress?.message(`正在整理: ${this.mangaName}`)
+      await this.organize_files()
+      write_log(`[gentleman] ${this.mangaName} 文件整理完成`)
     }
 
-    // Step 6: 按配置决定是否将下载文件整理归档（重命名为规范目录结构）
-    if (this.config.organize) {
-      await this.organize_files()
+    // 若上次已经写盘但整理或索引中断，重跑时复用已有元数据补索引。
+    if (fs.existsSync(metaFile)) {
+      await tryIndexMangaMetaFile(metaFile, {
+        website: this.website,
+        source: 'download',
+        sourcePath: this.mangaPath,
+      })
     }
 
     write_log(`[gentleman] ${this.mangaName} 订阅完毕`)
@@ -207,9 +222,6 @@ export default class Gentleman {
       subscribe_remove({ website: this.website, id: this.mangaId, name: this.params.name })
       write_log(`[subscribe]${this.mangaName} 已移除订阅链接`)
     }
-
-    // 通知任务系统当前订阅已完成，可退出进程
-    end_app()
   }
 
   /** 确保浏览器已初始化 */
@@ -243,8 +255,8 @@ export default class Gentleman {
     throw new Error(`Gentleman 登录检查失败: ${result.reason}`)
   }
 
-  /** 写入 meta.json 并索引到 manga_results / manga_chapters 记录表（仅已下载章节） */
-  private async index_meta(downloadedChapters: ChapterInfo[]) {
+  /** 写入已下载章节的 meta.json，并返回供归档后索引的路径。 */
+  private write_meta(downloadedChapters: ChapterInfo[]): string {
     const meta = {
       title: this.mangaName,
       website: this.website,
@@ -261,11 +273,7 @@ export default class Gentleman {
     }
     fs.writeFileSync(metaFile, JSON.stringify(meta, null, 2), 'utf-8')
 
-    await tryIndexMangaMetaFile(metaFile, {
-      website: this.website,
-      source: 'download',
-      sourcePath: this.mangaPath,
-    })
+    return metaFile
   }
 
   /** 按配置限制本次下载的章节数量，主要用于真实站点 E2E 测试控制成本 */
@@ -479,99 +487,39 @@ export default class Gentleman {
    *
    * 封面文件识别规则：文件名包含 "cover" 或 "logo"
    * 取最后一个匹配的封面（目录按字母序排列，最后一个即最新章节的封面）
-   * 最终将 .smanga 目录整体复制到归档路径，供前端展示使用
+   * 开启文件整理时，元数据在整理图片时同步至归档路径
    */
   async organize_meta_1() {
     if (!fs.existsSync(this.metaPath)) fs.mkdirSync(this.metaPath, { recursive: true })
 
-    // 遍历所有章节子目录，收集所有封面/logo 文件路径
     const covers: string[] = []
-    const chapters = fs.readdirSync(this.mangaPath)
-
-    for (const chapter of chapters) {
-      if (chapter.endsWith('.downloading')) continue
-      const filePath = path.join(this.mangaPath, chapter)
-      if (!fs.statSync(filePath).isDirectory()) continue
-      fs.readdirSync(filePath)
-        .filter((file) => file.includes('cover') || file.includes('logo'))
-        .forEach((file) => covers.push(path.join(filePath, file)))
+    for (const chapter of fs.readdirSync(this.mangaPath, { withFileTypes: true })) {
+      if (
+        !chapter.isDirectory() ||
+        chapter.name.startsWith('.') ||
+        chapter.name.endsWith('.downloading')
+      ) {
+        continue
+      }
+      const chapterPath = path.join(this.mangaPath, chapter.name)
+      for (const file of fs.readdirSync(chapterPath, { withFileTypes: true })) {
+        if (file.isFile() && isGentlemanNamedCover(file.name)) {
+          covers.push(path.join(chapterPath, file.name))
+        }
+      }
     }
 
-    if (covers.length === 0) return
-
-    // 用最新章节的封面覆盖 .smanga/cover.jpg
-    const latestCover = covers[covers.length - 1]
-    fs.copyFileSync(latestCover, path.join(this.metaPath, 'cover.jpg'))
-    // 将 .smanga 目录整体复制到归档路径（覆盖已有文件）
-    copy_folder(this.metaPath, this.organizeMetaPath)
+    const latestCover = covers.at(-1)
+    if (!latestCover) return
+    const jpeg = await readGentlemanCoverJpeg(latestCover)
+    if (!jpeg) return
+    fs.writeFileSync(path.join(this.metaPath, 'cover.jpg'), jpeg)
+    if (!this.config.organize) copy_folder(this.metaPath, this.organizeMetaPath)
   }
 
-  /**
-   * 将下载的原始文件整理到归档目录
-   *
-   * 原始下载目录结构（文件名格式：{章节号}_{图片序号}.jpg）：
-   *   mangaPath/同事換愛 185話/t4_images..._185_001.jpg
-   *
-   * 归档目标结构：
-   *   organizePath/mangaName/185/001.jpg   （以章节号为子目录，图片序号为文件名）
-   *
-   * 注意：已存在的章节目录会被跳过（增量归档），避免覆盖已有文件
-   */
+  /** 将已下载的图片复制到整理目录，保留已有的归档文件。 */
   async organize_files() {
-    const sourceChapters = fs.readdirSync(this.mangaPath)
-    const organizeMangaPath = path.join(this.organizePath, this.mangaName)
-    let coverFile = '' // 追踪最后遇到的封面文件路径，用于后续复制到各章节目录
-
-    if (!fs.existsSync(organizeMangaPath)) fs.mkdirSync(organizeMangaPath, { recursive: true })
-    const organizeChapters = fs.readdirSync(organizeMangaPath)
-
-    // 遍历下载目录中的每个章节子目录
-    for (const chapter of sourceChapters) {
-      if (chapter.endsWith('.downloading')) continue
-      const filePath = path.join(this.mangaPath, chapter)
-      if (!fs.statSync(filePath).isDirectory()) continue
-
-      const chapterImages = fs.readdirSync(filePath)
-      for (const image of chapterImages) {
-        if (!image.includes('jpg')) continue
-        // 封面/logo 文件单独记录路径，不参与归档
-        if (image.includes('cover') || image.includes('logo')) {
-          coverFile = path.join(filePath, image)
-          continue
-        }
-
-        // 解析文件名：格式为 "{前缀}_{章节号}_{图片序号}.jpg"
-        // split('_') 后取前两段：[0]=章节号, [1]=图片序号
-        const imageNums = image.split('_')
-        if (imageNums.length < 2) continue
-
-        const [chapterNum, imageNumRaw] = imageNums
-        const imageNum = imageNumRaw.split('.')[0] // 去掉 .jpg 后缀
-        const organizeChapterPath = path.join(organizeMangaPath, chapterNum)
-        const organizeFile = path.join(organizeChapterPath, `${imageNum}.jpg`)
-
-        // 仅当归档目录中不存在该章节目录时才复制（增量处理，避免重复写入）
-        if (!organizeChapters.includes(chapterNum)) {
-          fs.mkdirSync(organizeChapterPath, { recursive: true })
-        } else {
-          continue
-        }
-
-        fs.copyFileSync(path.join(filePath, image), organizeFile)
-      }
-    }
-
-    // 为每个已归档的章节目录补充封面文件（格式：章节目录.jpg，与目录平级）
-    if (coverFile) {
-      for (const chapter of organizeChapters) {
-        if (chapter === '.smanga') continue
-        const chapterDir = path.join(organizeMangaPath, chapter)
-        if (!fs.statSync(chapterDir).isDirectory()) continue
-        const chapterCover = `${chapterDir}.jpg`
-        if (fs.existsSync(chapterCover)) continue // 已有封面则跳过
-        fs.copyFileSync(coverFile, chapterCover)
-      }
-    }
+    await organizeGentlemanImages(this.mangaPath, this.organizePath)
   }
 
   /** 将站点中的相对地址、协议相对地址统一转换为完整 HTTPS URL。 */
