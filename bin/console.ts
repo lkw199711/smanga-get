@@ -13,6 +13,18 @@
 
 import 'reflect-metadata'
 import { Ignitor, prettyPrintError } from '@adonisjs/core'
+import { checkDataDirectory } from '../start/check_data_directory.js'
+
+// serve --hmr 会在 HTTP 子进程失败后继续监听，先检查才能让启动命令直接退出。
+if (process.argv[2] === 'serve') {
+  try {
+    await import('#start/env')
+    await checkDataDirectory()
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : error)
+    process.exit(1)
+  }
+}
 
 /**
  * URL to the application root. AdonisJS need it to resolve
