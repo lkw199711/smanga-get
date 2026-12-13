@@ -1,0 +1,116 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { mock } from 'node:test'
+import { test } from '@japa/runner'
+import { toomicsBrowser } from '#api/browser'
+import { MangaTask } from '#api/task'
+import { PassThroughScheduler } from '#services/scheduler'
+import { ToomicsChapterDownloader } from '#services/toomics/chapter-downloader'
+import { hasToomicsChapterUpdate, toomicsChapterExists } from '#services/toomics/local-chapters'
+import { getTestDataRoot } from '#tests/helpers/test_data_dir'
+
+test('Toomics retries a missing last page, resumes cached pages, and publishes only the full chapter', async ({
+  assert,
+}) => {
+  const mangaFolder = fs.mkdtempSync(path.join(getTestDataRoot(), 'toomics-resume-'))
+  const compressFolder = path.join(mangaFolder, '.compress')
+  const chapter = {
+    chapterName: 'Chapter 1',
+    url: 'https://toomics.example.test/tc/chapter/1',
+    downloadPath: path.join(mangaFolder, 'Chapter 1'),
+  }
+  const cacheFolder = `${chapter.downloadPath}.downloading`
+  const directRequests: string[] = []
+  const completed: string[] = []
+  const firstPage = Buffer.alloc(300, 1)
+  const lastPage = Buffer.alloc(300, 2)
+  let listTruncated = false
+  let lastPageAvailable = false
+  let signature = 1
+  let viewerOpens = 0
+  const imageUrl = (page: number) =>
+    `https://cdn.example.test/${page}.jpg?time=${signature}&code=${signature}&tri=${signature}`
+
+  const saveCookie = mock.method(toomicsBrowser, 'save_cookie', async () => {})
+  const newPage = mock.method(toomicsBrowser, 'new_page', async () => ({
+    async evaluate(expression: () => unknown) {
+      if (!expression.toString().includes('set_image_')) return 0
+      const pages = [{ index: 0, url: imageUrl(0), isLast: false }]
+      if (!listTruncated) pages.push({ index: 1, url: imageUrl(1), isLast: true })
+      return pages
+    },
+    async goto(url: string) {
+      if (url.endsWith('/viewer/S')) {
+        viewerOpens++
+        if (viewerOpens === 1) toomicsBrowser.buffs[imageUrl(0)] = firstPage
+        return { ok: (): boolean => true }
+      }
+      directRequests.push(url)
+      return {
+        ok: (): boolean => true,
+        headers: () => ({ 'content-type': lastPageAvailable ? 'image/jpeg' : 'text/html' }),
+        buffer: async () => lastPage,
+      }
+    },
+    async waitForFunction() {},
+    async setExtraHTTPHeaders() {},
+    async close() {},
+    mouse: { async move() {}, async wheel() {} },
+  }))
+  const newDownloader = () =>
+    new ToomicsChapterDownloader({
+      maxRetry: 1,
+      mangaUrl: 'https://toomics.example.test/tc/series/1',
+      scrollStep: 400,
+      scrollDelay: 0,
+      fastScrollDurationMs: 0,
+      onProgress: { report: (message) => completed.push(message), message() {} },
+    })
+
+  try {
+    fs.mkdirSync(chapter.downloadPath) // 旧版本遗留的空目录
+    assert.isTrue(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
+    await assert.rejects(async () => {
+      await newDownloader().downloadChapter(chapter)
+    }, /缺少第 2 页.*等待续传/)
+    assert.deepEqual(directRequests, [imageUrl(1), imageUrl(1)])
+    assert.deepEqual(completed, [])
+    assert.deepEqual(fs.readdirSync(chapter.downloadPath), [])
+    assert.deepEqual(fs.readdirSync(path.join(cacheFolder, 'images')), ['00000.jpg'])
+    assert.isTrue(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
+    assert.isFalse(toomicsChapterExists(mangaFolder, compressFolder, chapter.chapterName))
+
+    listTruncated = true
+    await assert.rejects(async () => {
+      await newDownloader().downloadChapter(chapter)
+    }, /缺少末页标记/)
+    assert.deepEqual(fs.readdirSync(path.join(cacheFolder, 'images')), ['00000.jpg'])
+
+    let taskAttempts = 0
+    const queue = new MangaTask([{ website: 'toomics', id: 1, name: 'Resume test' }], () => {
+      taskAttempts++
+      if (taskAttempts > 1) {
+        listTruncated = false
+        lastPageAvailable = true
+        signature++
+      }
+      return { start: () => newDownloader().downloadChapter(chapter) }
+    })
+    queue.scheduler = new PassThroughScheduler()
+    await queue.run()
+    assert.equal(taskAttempts, 2)
+    assert.lengthOf(directRequests, 3)
+    assert.equal(directRequests[2], imageUrl(1))
+    assert.deepEqual(completed, ['Chapter 1 下载完成'])
+    assert.deepEqual(fs.readdirSync(chapter.downloadPath).sort(), ['00000.jpg', '00001.jpg'])
+    assert.deepEqual(fs.readFileSync(path.join(chapter.downloadPath, '00000.jpg')), firstPage)
+    assert.deepEqual(fs.readFileSync(path.join(chapter.downloadPath, '00001.jpg')), lastPage)
+    assert.isFalse(fs.existsSync(cacheFolder))
+    assert.isFalse(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
+  } finally {
+    newPage.mock.restore()
+    saveCookie.mock.restore()
+    toomicsBrowser.clear_buffs()
+    fs.rmSync(mangaFolder, { recursive: true, force: true })
+  }
+})

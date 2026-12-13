@@ -1,7 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-
-export const chapterDownloadSuffix = '.downloading'
+import { chapterDownloadSuffix } from '#utils/index'
 
 /**
  * 读取漫画在下载目录和压缩目录中已经存在的章节名。

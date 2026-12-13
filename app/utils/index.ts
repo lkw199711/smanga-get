@@ -401,6 +401,8 @@ export function update_sync_cloud_time(website: string) {
   }
 }
 
+export const chapterDownloadSuffix = '.downloading'
+
 export function get_failed_chapters() {
   if (!fs.existsSync(failedChaptersFile)) {
     return null

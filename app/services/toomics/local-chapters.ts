@@ -1,0 +1,51 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { chapterDownloadSuffix } from '#utils/index'
+
+export function toomicsChapterExists(
+  mangaFolder: string,
+  compressFolder: string,
+  name: string
+): boolean {
+  const folder = path.join(mangaFolder, name)
+  const stat = fs.statSync(folder, { throwIfNoEntry: false })
+  if (stat?.isDirectory() && fs.readdirSync(folder).length > 0) return true
+  return (
+    fs.statSync(path.join(compressFolder, `${name}.zip`), { throwIfNoEntry: false })?.isFile() ===
+    true
+  )
+}
+
+export function hasPendingToomicsChapters(mangaFolder: string, compressFolder: string): boolean {
+  if (!fs.existsSync(mangaFolder)) return false
+  return fs.readdirSync(mangaFolder, { withFileTypes: true }).some((entry) => {
+    if (!entry.isDirectory() || !entry.name.endsWith(chapterDownloadSuffix)) return false
+    const chapterName = entry.name.slice(0, -chapterDownloadSuffix.length)
+    return !toomicsChapterExists(mangaFolder, compressFolder, chapterName)
+  })
+}
+
+export function hasToomicsChapterUpdate(
+  mangaFolder: string,
+  compressFolder: string,
+  chapterCount: number
+): boolean {
+  if (hasPendingToomicsChapters(mangaFolder, compressFolder)) return true
+
+  const completed = new Set<string>()
+  if (fs.existsSync(mangaFolder)) {
+    for (const entry of fs.readdirSync(mangaFolder, { withFileTypes: true })) {
+      if (!entry.isDirectory() || entry.name === '.smanga') continue
+      if (entry.name.endsWith(chapterDownloadSuffix)) continue
+      if (fs.readdirSync(path.join(mangaFolder, entry.name)).length > 0) completed.add(entry.name)
+    }
+  }
+  if (fs.existsSync(compressFolder)) {
+    for (const entry of fs.readdirSync(compressFolder, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.zip') && /\d/.test(entry.name)) {
+        completed.add(entry.name.slice(0, -4))
+      }
+    }
+  }
+  return completed.size + 0.9 < chapterCount
+}

@@ -14,7 +14,6 @@ import path from 'path'
 import { delay, make_can_be_floder, read_json, write_log, dataRoot, TaskSkipError } from '#utils/index'
 import { humanScroll } from '#utils/human'
 import { toomicsBrowser } from '#api/browser'
-import { subscribe_remove } from '#api/subsribe'
 import { ToomicsBrowserSession } from './browser-session.js'
 
 /** 漫画元数据（标题、作者、封面等，写入 .smanga/meta.json） */
@@ -45,7 +44,6 @@ export interface ToomicsChapter {
 
 export class ToomicsMetaFetcher {
   private domain = 'https://toomics.com'
-  private website: string
   private langTag: string
   private mangaId: number
   private mangaName: string
@@ -69,7 +67,6 @@ export class ToomicsMetaFetcher {
   private onProgress?: { setTotal: (n: number) => void; report: (msg: string) => void; message: (msg: string) => void }
 
   constructor(opts: {
-    website: string
     langTag: string
     mangaId: number
     mangaName: string
@@ -82,7 +79,6 @@ export class ToomicsMetaFetcher {
     scrollDelay: number
     onProgress?: any
   }) {
-    this.website = opts.website
     this.langTag = opts.langTag
     this.mangaId = opts.mangaId
     this.mangaName = opts.mangaName
@@ -138,12 +134,6 @@ export class ToomicsMetaFetcher {
     const finished = ['完结', '完結', 'End'].includes(finishedTxt.trim())
 
     this.meta = { title, author, finished, audlt: this.adult, describe, banner, cover, bannerBackground }
-
-    if (finished) {
-      write_log(`[toomics update] ${this.mangaName} 已完结。`)
-      subscribe_remove({ website: this.website, id: this.mangaId })
-      write_log(`[subscribe] ${this.mangaName} 已移除订阅链接`)
-    }
 
     // 用标题更新漫画名（可能与订阅传入的名称不同）
     const newMangaName = make_can_be_floder(title)

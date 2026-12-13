@@ -560,6 +560,10 @@ class UseToomicsBrowser extends UseBrowser {
       this.websiteConfig.coverCache || this.config.coverCache || this.config.cacheRoot || ''
   }
 
+  remove_saved_cookie() {
+    fs.rmSync(this.cookieFile, { force: true })
+  }
+
   // 优先把缓存图片直接返回给页面，未命中时再走网络请求。
   protected async handleRequest(page: puppeteer.Page, request: puppeteer.HTTPRequest) {
     if (request.resourceType() === 'image') {
@@ -595,6 +599,7 @@ class UseToomicsBrowser extends UseBrowser {
       this.image403Count++
       return
     }
+    if (!response.ok()) return
 
     const contentType = response.headers()['content-type'] ?? ''
     if (!/image/i.test(contentType) || response.request().resourceType() !== 'image') return

@@ -5,6 +5,7 @@ import {
   delay,
   copy_folder,
   get_failed_chapters,
+  chapterDownloadSuffix,
 } from '#utils/index'
 import { betweenChapterDelay } from '#utils/human'
 import { zip_directory } from '#utils/zip'
@@ -16,7 +17,6 @@ import { tryIndexMangaMetaFile, recordChapterDownload } from '#api/manga'
 import { omegascansBrowser } from '#api/browser'
 import path from 'node:path'
 import {
-  chapterDownloadSuffix,
   countLocalChapters,
   getLocalChapterNames,
   localChapterExists,

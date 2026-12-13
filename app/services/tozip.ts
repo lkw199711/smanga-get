@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import fs from 'fs';
 import path from 'path';
 import { createRequire } from 'module'
-import { s_delete, copy_folder, read_json, end_app, get_config } from "#utils/index";
+import { s_delete, copy_folder, read_json, end_app, get_config, chapterDownloadSuffix } from "#utils/index";
 const require = createRequire(import.meta.url)
 const archiver = require('archiver');
 
@@ -154,7 +154,7 @@ async function zipAndRemoveFolders(sourceDir: string, outputPath: string) {
 
     // 处理每个子文件夹
     for (const item of items) {
-      if (item.isDirectory() && item.name.endsWith('.downloading')) continue
+      if (item.isDirectory() && item.name.endsWith(chapterDownloadSuffix)) continue
 
       // 文件直接复制
       if (!item.isDirectory()) {

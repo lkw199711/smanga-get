@@ -14,6 +14,7 @@ import { get_config, make_can_be_floder, set_config, dataRoot, write_json, write
 import MangaResult from '#models/manga_result'
 import ToomicsAll from '#services/toomics-all'
 import ToomicsDayUpdate from '#services/toomics-update'
+import { hasToomicsChapterUpdate } from '#services/toomics/local-chapters'
 let subsribeCron: any = { stop: () => { } }
 let toomicsScAllCoversCron: any = { stop: () => { } }
 let toomicsTcAllCoversCron: any = { stop: () => { } }
@@ -157,23 +158,7 @@ function hasChapterUpdate(mangaName: string, chapterCount: number, website: stri
   const mangaFolder = path.join(downloadPath, mangaName)
   const compressFolder = path.join(compressPath, mangaName)
 
-  let localCount = 0
-  if (fs.existsSync(mangaFolder)) {
-    localCount = fs.readdirSync(mangaFolder).filter(
-      (item) => fs.statSync(path.join(mangaFolder, item)).isDirectory() && item !== '.smanga'
-    ).length
-  }
-
-  let compressedOnly = 0
-  if (fs.existsSync(compressFolder)) {
-    const localNames = new Set(fs.existsSync(mangaFolder) ? fs.readdirSync(mangaFolder) : [])
-    compressedOnly = fs.readdirSync(compressFolder).filter(
-      (item) => item.endsWith('.zip') && /\d/.test(item) && !localNames.has(item.replace('.zip', ''))
-    ).length
-  }
-
-  // write_log(`[toomics all] ${mangaName}, ${chapterCount}, ${configKey}, localCount: ${localCount}, compressedOnly: ${compressedOnly}`)
-  return localCount + compressedOnly + 0.9 < chapterCount
+  return hasToomicsChapterUpdate(mangaFolder, compressFolder, chapterCount)
 }
 
 export async function task_allocation() {
