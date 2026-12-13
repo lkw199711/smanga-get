@@ -17,6 +17,7 @@ import { PassThroughScheduler, AntiBotScheduler, type TaskScheduler } from '#ser
 import SyncCloud from '#services/sync-cloud'
 import Toomics from '#services/toomics'
 import ToomicsAll from '#services/toomics-all'
+import { imageAuditTasks, ImageAuditTaskService, isImageAuditTask } from '#services/image-audit'
 import ToomicsDayUpdate from '#services/toomics-update'
 import ToZip from '#services/tozip'
 import { resetGentlemanAccessProbeDecision } from '#services/gentleman-auth'
@@ -147,6 +148,7 @@ type TaskRemoveOptions = {
 }
 
 const noMangaIdWebsites = new Set([
+  ...Object.keys(imageAuditTasks),
   'toomics-covers-sc',
   'toomics-covers-tc',
   'omegascans-update',
@@ -457,7 +459,7 @@ class Task {
    *
    * service 可先调用 setTotal 设置总章节数，再通过 report/subProgress 推进进度。
    */
-  protected createChapterReporter(): ChapterReporter {
+  protected createChapterReporter(stage = '下载中'): ChapterReporter {
     let completedCount = 0
     let totalChapters = 0
     const startPercent = 5
@@ -470,7 +472,7 @@ class Task {
           : startPercent
       this.setProgress({
         percent: Math.round(percent),
-        stage: '下载中',
+        stage,
         current: completedCount,
         total: totalChapters,
       })
@@ -484,7 +486,7 @@ class Task {
       report: (message: string) => {
         completedCount++
         this.setProgress({
-          stage: '下载中',
+          stage,
           message,
           subCurrent: undefined,
           subTotal: undefined,
@@ -642,6 +644,9 @@ async function createTaskService(
   task: taskType,
   reporter: ReturnType<Task['createChapterReporter']>
 ): Promise<TaskService | null> {
+  if (isImageAuditTask(task.website)) {
+    return new ImageAuditTaskService(imageAuditTasks[task.website].site, reporter)
+  }
   switch (task.website) {
     case 'toomics':
       return new Toomics(task, reporter)
@@ -767,7 +772,7 @@ export class MangaTask extends Task {
         message: `${task.website} ${task.name || task.id} 正在准备`,
       })
 
-      const reporter = this.createChapterReporter()
+      const reporter = this.createChapterReporter(isImageAuditTask(task.website) ? '检测中' : undefined)
       const taskService = await this.serviceFactory(task, reporter)
 
       if (!taskService) {

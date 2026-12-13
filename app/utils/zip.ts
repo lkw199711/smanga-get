@@ -1,34 +1,28 @@
-import fs from 'fs'
-import { createRequire } from 'module'
-const require = createRequire(import.meta.url)
-const archiver = require('archiver');
+import fs from 'node:fs'
+import { pipeline } from 'node:stream/promises'
+import archiver, { type Archiver } from 'archiver'
 
-export async function zip_directory(sourceDir: string, outputPath: string) {
-  return new Promise((resolve, reject) => {
+async function writeZip(outputPath: string, addEntries: (archive: Archiver) => void) {
+  const archive = archiver('zip', { zlib: { level: 9 } })
+  const output = pipeline(archive, fs.createWriteStream(outputPath))
+  try {
+    addEntries(archive)
+    await Promise.all([output, archive.finalize()])
+  } catch (error) {
+    archive.destroy()
+    await output.catch(() => {})
+    throw error
+  }
+  console.log(`${outputPath} 已创建 (${archive.pointer()} bytes)`)
+  return true
+}
 
-    // 创建输出流
-    const output = fs.createWriteStream(outputPath);
-    const archive = archiver('zip', { zlib: { level: 9 } });
+export function zip_directory(sourceDir: string, outputPath: string) {
+  return writeZip(outputPath, (archive) => archive.directory(sourceDir, false))
+}
 
-    // 监听完成事件
-    output.on('close', () => {
-      console.log(`${outputPath} 已创建 (${archive.pointer()} bytes)`);
-      resolve(true);
-    });
-
-    // 监听错误
-    archive.on('error', (err: any) => {
-      reject(err);
-      throw err;
-    });
-
-    // 管道连接
-    archive.pipe(output);
-
-    // 添加文件夹内容
-    archive.directory(sourceDir, false);
-
-    // 完成归档
-    archive.finalize();
+export function zipFiles(files: ReadonlyMap<string, string>, outputPath: string) {
+  return writeZip(outputPath, (archive) => {
+    for (const [name, file] of files) archive.file(file, { name })
   })
 }

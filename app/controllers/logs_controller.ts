@@ -1,5 +1,6 @@
 import type { HttpContext } from '@adonisjs/core/http'
 import { get_log, get_log_by_date, clear_log, list_log_dates } from '#utils/index'
+import { listImageAuditLogDates, readImageAuditLog } from '#utils/image-audit-log'
 
 function parseLogContent(content: string) {
     const lines = content.split(/\r?\n/)
@@ -19,12 +20,15 @@ export default class LogsController {
     }
 
     get({ request }: HttpContext) {
-        const date = request.qs().date as string | undefined
+        const query = request.qs()
+        const date = typeof query.date === 'string' ? query.date : undefined
+        if (query.category === 'image-audit') return parseLogContent(readImageAuditLog(date))
         const content = date ? get_log_by_date(date) : get_log()
         return parseLogContent(content)
     }
 
-    dates() {
+    dates({ request }: HttpContext) {
+        if (request.qs().category === 'image-audit') return listImageAuditLogDates()
         return list_log_dates()
     }
 }

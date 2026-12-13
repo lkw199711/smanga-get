@@ -3,6 +3,7 @@ import { humanScroll, randomMouseMove, fastScroll } from '#utils/human'
 import { toomicsBrowser } from '#api/browser'
 import type { Page } from 'rebrowser-puppeteer'
 import { minimumPageSize, ToomicsChapterCache } from './chapter-cache.js'
+import { hasCompleteToomicsImageList, readToomicsViewerImages } from './viewer.js'
 
 export interface ChapterInfo {
   chapterName: string
@@ -10,8 +11,6 @@ export interface ChapterInfo {
   downloadPath: string
   doNotDownload?: boolean
 }
-
-type ViewerImage = { index: number; url: string; isLast: boolean }
 
 export class ToomicsChapterDownloader {
   constructor(
@@ -25,22 +24,26 @@ export class ToomicsChapterDownloader {
     }
   ) {}
 
-  async downloadChapter(chapter: ChapterInfo): Promise<void> {
+  async downloadChapter(
+    chapter: ChapterInfo,
+    saveImageCount?: (imageCount: number) => void
+  ): Promise<number | undefined> {
     const { chapterName, url, downloadPath, doNotDownload } = chapter
     const cache = doNotDownload ? null : new ToomicsChapterCache(downloadPath, url)
     let missingPages: number[] = []
 
     for (let attempt = 0; attempt <= this.options.maxRetry; attempt++) {
-      missingPages = await this.downloadChapterOnce(chapter, cache)
+      const result = await this.downloadChapterOnce(chapter, cache)
+      missingPages = result.missingPages
       if (missingPages.length === 0) {
-        if (cache) {
-          cache.publish()
-          write_log(`[chapter download] ${chapterName} 下载完成`)
-          this.options.onProgress?.report(`${chapterName} 下载完成`)
-          await delay(1000)
-          end_app()
-        }
-        return
+        if (!cache) return
+
+        cache.publish(result.imageCount, () => saveImageCount?.(result.imageCount))
+        write_log(`[chapter download] ${chapterName} 下载完成`)
+        this.options.onProgress?.report(`${chapterName} 下载完成`)
+        await delay(1000)
+        end_app()
+        return result.imageCount
       }
 
       write_log(`[chapter download] ${chapterName} 缺少第 ${missingPages.join('、')} 页`)
@@ -52,7 +55,7 @@ export class ToomicsChapterDownloader {
   private async downloadChapterOnce(
     chapter: ChapterInfo,
     cache: ToomicsChapterCache | null
-  ): Promise<number[]> {
+  ): Promise<{ imageCount: number; missingPages: number[] }> {
     const { chapterName, url } = chapter
     const { onProgress, mangaUrl, scrollStep, scrollDelay, fastScrollDurationMs } = this.options
     const chapterPage = await toomicsBrowser.new_page()
@@ -79,12 +82,12 @@ export class ToomicsChapterDownloader {
         await fastScroll(chapterPage, fastScrollDurationMs, scrollStep, scrollDelay)
         await randomMouseMove(chapterPage)
         onProgress?.report(`${chapterName} 足迹浏览完成`)
-        return []
+        return { imageCount: 0, missingPages: [] }
       }
 
       // 首次下载通过阅读器触发懒加载，续传直接检查已缓存页和缺失页。
       if (!cache.hasSavedImages()) await this.loadViewerImages(chapterPage)
-      const images = await this.readViewerImages(chapterPage)
+      const images = await readToomicsViewerImages(chapterPage)
       const forbiddenImages = toomicsBrowser.image403Count
       if (images.length > 10 && forbiddenImages > images.length * 0.5) {
         const message = `[cookie] ${chapterName} 图片 403 占比过高 (${forbiddenImages}/${images.length})，判定 cookie 已过期`
@@ -99,11 +102,7 @@ export class ToomicsChapterDownloader {
         const message = `${chapterName} 章节图片列表为空，请检查登录和页面状态后重试`
         throw Object.assign(new TaskAbortError(message), { debugPage: chapterPage })
       }
-      if (
-        images.some(
-          (image, index) => image.index !== index || image.isLast !== (index === images.length - 1)
-        )
-      ) {
+      if (!hasCompleteToomicsImageList(images)) {
         throw new Error(`${chapterName} 章节图片页码不连续或缺少末页标记，等待重试`)
       }
 
@@ -123,7 +122,7 @@ export class ToomicsChapterDownloader {
           missingPages.push(index + 1)
         }
       }
-      return missingPages
+      return { imageCount: images.length, missingPages }
     } catch (error) {
       keepPageForDebugging = error instanceof TaskAbortError
       throw error
@@ -160,27 +159,6 @@ export class ToomicsChapterDownloader {
         { timeout: 30_000 }
       )
       .catch(() => {})
-  }
-
-  private async readViewerImages(page: Page): Promise<ViewerImage[]> {
-    return await page.evaluate(() => {
-      const doc = (globalThis as any).document
-      const elements = doc.querySelectorAll('#viewer-img img[id^="set_image_"]')
-      return Array.from(elements, (image: any) => {
-        const src = image.getAttribute('src') || ''
-        const source = !src || src.startsWith('data:image') ? image.getAttribute('data-src') : src
-        let url = ''
-        if (source) {
-          const resolved = new URL(source, doc.baseURI)
-          if (resolved.protocol === 'https:' || resolved.protocol === 'http:') url = resolved.href
-        }
-        return {
-          index: Number(image.id.slice('set_image_'.length)),
-          url,
-          isLast: image.classList.contains('last_image'),
-        }
-      })
-    })
   }
 
   /** 使用阅读页会话直接补抓浏览器缓冲区中缺失的图片。 */

@@ -13,6 +13,7 @@ import * as fs from 'fs'
 import path from 'path'
 import { delay, make_can_be_floder, read_json, write_log, dataRoot, TaskSkipError } from '#utils/index'
 import { humanScroll } from '#utils/human'
+import { preserveChapterImageCounts, writeMangaMetadata } from '#utils/chapter-meta'
 import { toomicsBrowser } from '#api/browser'
 import { ToomicsBrowserSession } from './browser-session.js'
 
@@ -27,7 +28,7 @@ export interface ToomicsMeta {
   cover: string            // 封面图片 URL（移动端展示用）
   bannerBackground: string // 横幅背景图 URL
   publishDate?: string     // 最新章节发布日期
-  chapters?: any[]         // 章节列表快照
+  chapters?: ToomicsChapter[] // 章节列表快照
   covers?: string[]        // 历史封面 URL 集合（来自 toomics-all.json）
   banners?: string[]       // 历史横幅图片 URL 合集（meta.json 自维护）
   bannerBackgrounds?: string[] // 历史横幅背景图 URL 合集（meta.json 自维护）
@@ -40,6 +41,7 @@ export interface ToomicsChapter {
   date: string    // 发布日期
   url: string     // 详情页完整 URL
   isFree: boolean // 是否免费阅读
+  imageCount?: number // 下载完成时核验的阅读器总页数
 }
 
 export class ToomicsMetaFetcher {
@@ -47,6 +49,7 @@ export class ToomicsMetaFetcher {
   private langTag: string
   private mangaId: number
   private mangaName: string
+  private keepMangaFolder: boolean
   private downloadPath: string
   private compressPath: string
   private metaFolder: string = ''
@@ -70,6 +73,7 @@ export class ToomicsMetaFetcher {
     langTag: string
     mangaId: number
     mangaName: string
+    keepMangaFolder?: boolean
     downloadPath: string
     compressPath: string
     chapterCount: number
@@ -82,6 +86,7 @@ export class ToomicsMetaFetcher {
     this.langTag = opts.langTag
     this.mangaId = opts.mangaId
     this.mangaName = opts.mangaName
+    this.keepMangaFolder = Boolean(opts.keepMangaFolder)
     this.downloadPath = opts.downloadPath
     this.compressPath = opts.compressPath
     this.chapterCount = opts.chapterCount
@@ -136,7 +141,7 @@ export class ToomicsMetaFetcher {
     this.meta = { title, author, finished, audlt: this.adult, describe, banner, cover, bannerBackground }
 
     // 用标题更新漫画名（可能与订阅传入的名称不同）
-    const newMangaName = make_can_be_floder(title)
+    const newMangaName = this.keepMangaFolder ? this.mangaName : make_can_be_floder(title)
     this.mangaName = newMangaName
     this.metaFolder = path.join(this.downloadPath, newMangaName, '.smanga')
     this.mangaFolder = path.join(this.downloadPath, newMangaName)
@@ -264,7 +269,10 @@ export class ToomicsMetaFetcher {
         const rawData = fs.readFileSync(metaFile, 'utf-8')
         oldMeta = JSON.parse(rawData)
       } catch { /* 忽略损坏的 meta.json */ }
-      if (oldMeta && oldMeta.chapters?.length !== this.chapters.length) {
+    }
+    if (this.meta) {
+      this.meta.chapters = preserveChapterImageCounts(this.chapters, oldMeta?.chapters, 'url')
+      if (oldMeta && oldMeta.chapters?.length !== this.meta.chapters.length) {
         this.metaUpdate = true
       }
     }
@@ -352,8 +360,8 @@ export class ToomicsMetaFetcher {
 
     // ---- 写入 meta.json ----
     // 条件：首次写入、有章节更新、或 banner/cover 有变化
-    if (!fs.existsSync(metaFile) || this.metaUpdate || this.downloadMetaError) {
-      fs.writeFileSync(metaFile, JSON.stringify(this.meta, null, 2))
+    if (!oldMeta || this.metaUpdate || this.downloadMetaError) {
+      writeMangaMetadata(metaFile, this.meta)
 
       // 写入最新 banner / bannerBackground（始终覆盖为当前最新）
       if (toomicsBrowser.buffs[this.meta.banner]) {

@@ -1,0 +1,313 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { test } from '@japa/runner'
+import { auditChapterImages } from '#services/image-audit'
+import { organizeGentlemanImages } from '#services/gentleman-organize'
+import { MangaTask } from '#api/task'
+import { get_config, replace_config } from '#utils/index'
+import { readImageAuditLog, listImageAuditLogDates } from '#utils/image-audit-log'
+import { zip_directory } from '#utils/zip'
+import { hasChapterRepair } from '#utils/chapter-repair'
+import { readChapterPageFiles } from '#services/chapter-page-audit'
+import { getTestDataRoot } from '#tests/helpers/test_data_dir'
+
+function writePages(directory: string, pages: string[]) {
+  fs.mkdirSync(directory, { recursive: true })
+  for (const name of pages) fs.writeFileSync(path.join(directory, name), Buffer.alloc(300))
+}
+
+function writeMetadata(book: string, chapters: object[]) {
+  const metadata = path.join(book, '.smanga')
+  fs.mkdirSync(metadata, { recursive: true })
+  fs.writeFileSync(path.join(metadata, 'meta.json'), JSON.stringify({ chapters }))
+}
+
+test('the Toomics queue task uses configured paths and writes the separate audit log', async ({
+  assert,
+}) => {
+  const root = fs.mkdtempSync(path.join(getTestDataRoot(), 'image-audit-queue-'))
+  const config = get_config() ?? {}
+  try {
+    const book = path.join(root, 'Library', 'Book')
+    const source = path.join(root, 'ZIP fixture')
+    const archive = path.join(book, 'Chapter 1.zip')
+    writeMetadata(book, [{ name: 'Chapter 1', imageCount: 2 }])
+    writePages(source, ['00000.jpg'])
+    await zip_directory(source, archive)
+    replace_config({
+      ...config,
+      'toomics': {},
+      'toomics-sc': {},
+      'toomics-en': {},
+      'toomics-tc': { compressPath: path.dirname(book) },
+    })
+    const queue = new MangaTask([{ website: 'toomics-image-audit', id: 0, name: '测试缺图检测' }])
+    await queue.run()
+    assert.isFalse(fs.existsSync(archive))
+    assert.include(readImageAuditLog(), `已删除缺图 ZIP ${archive}`)
+    assert.include(listImageAuditLogDates(), new Date().toISOString().slice(0, 10))
+  } finally {
+    replace_config(config)
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('audits mark a damaged directory and rebuild a damaged ZIP from the complete source', async ({
+  assert,
+}) => {
+  const root = fs.mkdtempSync(path.join(getTestDataRoot(), 'image-audit-numbered-'))
+  const download = path.join(root, 'download')
+  const archive = path.join(root, 'archive')
+  const rawBook = path.join(download, 'Book')
+  const zipBook = path.join(archive, 'Book')
+  const incomplete = path.join(rawBook, 'Chapter 1')
+  const complete = path.join(rawBook, 'Chapter 2')
+  const healthyZip = path.join(zipBook, 'Chapter 1.zip')
+  const missingZip = path.join(zipBook, 'Chapter 2.zip')
+  const legacyZip = path.join(zipBook, 'Chapter 3.zip')
+  const unreadableZip = path.join(zipBook, 'Chapter 4.zip')
+  const messages: string[] = []
+
+  try {
+    writeMetadata(rawBook, [
+      { name: 'Chapter 1', imageCount: 2 },
+      { name: 'Chapter 2', imageCount: 2 },
+      { name: 'Chapter 3', imageNum: 2 },
+      { name: 'Chapter 4', imageCount: 2 },
+    ])
+    writePages(incomplete, ['00000.jpg'])
+    writePages(complete, ['00000.jpg', '00001.jpg'])
+    fs.mkdirSync(zipBook, { recursive: true })
+    await zip_directory(complete, healthyZip)
+    await zip_directory(incomplete, missingZip)
+    await zip_directory(incomplete, legacyZip)
+    fs.writeFileSync(unreadableZip, 'not a ZIP')
+
+    const result = await auditChapterImages(
+      'omegascans',
+      [
+        [
+          { directory: download, role: 'download' },
+          { directory: archive, role: 'archive' },
+        ],
+      ],
+      { deleteMissingArchives: true, log: (message) => messages.push(message) }
+    )
+
+    assert.deepEqual(result, {
+      checked: 5,
+      incomplete: 2,
+      marked: 1,
+      rebuilt: 1,
+      deleted: 0,
+      warnings: 0,
+      withoutCount: 1,
+      errors: 1,
+    })
+    assert.isTrue(fs.existsSync(healthyZip))
+    assert.isTrue(fs.existsSync(legacyZip))
+    assert.isTrue(fs.existsSync(unreadableZip))
+    assert.isTrue(fs.existsSync(path.join(incomplete, '00000.jpg')))
+    assert.isTrue(hasChapterRepair(incomplete))
+    assert.isFalse(hasChapterRepair(complete))
+    assert.deepEqual(
+      (await readChapterPageFiles(missingZip, true)).map((page) => page.name).sort(),
+      ['00000.jpg', '00001.jpg']
+    )
+    assert.isTrue(
+      messages.some((message) => message.includes('重新压缩 ZIP') && message.includes(missingZip))
+    )
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('legacy chapters still check gaps, empty images, small files, and duplicate page numbers', async ({
+  assert,
+}) => {
+  const root = fs.mkdtempSync(path.join(getTestDataRoot(), 'image-audit-legacy-'))
+  const book = path.join(root, 'Book')
+  const fixture = path.join(root, 'fixtures')
+  const messages: string[] = []
+  try {
+    writeMetadata(book, [{ name: 'Contiguous', imageNum: 4 }])
+    const gap = path.join(fixture, 'Gap')
+    const empty = path.join(fixture, 'Empty')
+    const suspicious = path.join(fixture, 'Suspicious')
+    const contiguous = path.join(fixture, 'Contiguous')
+    writePages(gap, ['00000.jpg', '00002.jpg'])
+    writePages(empty, ['00000.jpg', '00001.jpg'])
+    fs.writeFileSync(path.join(empty, '00000.jpg'), '')
+    writePages(suspicious, ['00000.jpg', '00000.png', '00001.jpg'])
+    fs.writeFileSync(path.join(suspicious, '00000.jpg'), Buffer.alloc(120))
+    writePages(contiguous, ['00000.jpg', '00001.jpg'])
+    writePages(path.join(book, 'Raw gap'), ['00000.jpg', '00002.jpg'])
+    writePages(path.join(book, 'Recoverable'), ['00000.jpg', '00001.jpg', '00002.jpg'])
+    for (const chapter of [gap, empty, suspicious, contiguous]) {
+      await zip_directory(chapter, path.join(book, `${path.basename(chapter)}.zip`))
+    }
+    const recoverableZip = path.join(book, 'Recoverable.zip')
+    await zip_directory(gap, recoverableZip)
+
+    const result = await auditChapterImages(
+      'toomics',
+      [[{ directory: book, role: 'download', singleManga: true }]],
+      { deleteMissingArchives: true, log: (message) => messages.push(message) }
+    )
+
+    assert.deepEqual(result, {
+      checked: 7,
+      incomplete: 4,
+      marked: 1,
+      rebuilt: 1,
+      deleted: 2,
+      warnings: 2,
+      withoutCount: 7,
+      errors: 0,
+    })
+    assert.isFalse(fs.existsSync(path.join(book, 'Gap.zip')))
+    assert.isFalse(fs.existsSync(path.join(book, 'Empty.zip')))
+    assert.isTrue(fs.existsSync(path.join(book, 'Suspicious.zip')))
+    assert.isTrue(fs.existsSync(path.join(book, 'Contiguous.zip')))
+    assert.deepEqual(
+      (await readChapterPageFiles(recoverableZip, true)).map((file) => file.name).sort(),
+      ['00000.jpg', '00001.jpg', '00002.jpg']
+    )
+    assert.isTrue(fs.existsSync(path.join(book, 'Raw gap', '00000.jpg')))
+    assert.isTrue(hasChapterRepair(path.join(book, 'Raw gap')))
+    assert.isTrue(messages.some((message) => message.includes('断号 2')))
+    assert.isTrue(messages.some((message) => message.includes('不足 250 字节')))
+    assert.isTrue(messages.some((message) => message.includes('重复页码 1')))
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('Gentleman checks legacy ZIP sequences without comparing separate chapter groups', async ({
+  assert,
+}) => {
+  const root = fs.mkdtempSync(path.join(getTestDataRoot(), 'image-audit-gentleman-legacy-'))
+  const book = path.join(root, 'Book')
+  const split = path.join(root, 'split')
+  const gap = path.join(root, 'gap')
+  const ambiguous = path.join(root, 'ambiguous')
+  const messages: string[] = []
+  try {
+    fs.mkdirSync(book)
+    writePages(split, ['010002.jpg', '010003.jpg', '011001.jpg', '011002.jpg'])
+    writePages(gap, ['001.jpg', '003.jpg'])
+    writePages(ambiguous, ['001.jpg', 'unnumbered.jpg', '003.jpg'])
+    for (const [name, source] of [
+      ['010', gap],
+      ['011', split],
+      ['012', ambiguous],
+    ]) {
+      await zip_directory(source, path.join(book, `${name}.zip`))
+    }
+
+    const result = await auditChapterImages(
+      'gentleman',
+      [[{ directory: book, role: 'archive', singleManga: true }]],
+      { deleteMissingArchives: true, log: (message) => messages.push(message) }
+    )
+
+    assert.equal(result.checked, 3)
+    assert.equal(result.withoutCount, 3)
+    assert.equal(result.incomplete, 1)
+    assert.equal(result.deleted, 1)
+    assert.isFalse(fs.existsSync(path.join(book, '010.zip')))
+    assert.isTrue(fs.existsSync(path.join(book, '011.zip')))
+    assert.isTrue(fs.existsSync(path.join(book, '012.zip')))
+    assert.isTrue(
+      messages.some((message) => message.includes('010.zip') && message.includes('断号 2'))
+    )
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a merged Gentleman chapter checks the ZIPs against the pages routed to each archive chapter', async ({
+  assert,
+}) => {
+  const root = fs.mkdtempSync(path.join(getTestDataRoot(), 'image-audit-gentleman-'))
+  const download = path.join(root, 'download')
+  const archive = path.join(root, 'archive')
+  const rawBook = path.join(download, 'Book')
+  const sourceName = 'Book 10-11話'
+  const missingZip = path.join(archive, 'Book', '010.zip')
+  const completeZip = path.join(archive, 'Book', '011.zip')
+
+  try {
+    writeMetadata(rawBook, [{ name: sourceName, imageCount: 4 }])
+    writePages(path.join(rawBook, sourceName), [
+      '010001.jpg',
+      '010002.jpg',
+      '011001.jpg',
+      'cover.jpg',
+    ])
+    const normalized = path.join(root, 'zip-source')
+    writePages(normalized, ['001.jpg'])
+    fs.mkdirSync(path.dirname(missingZip), { recursive: true })
+    await zip_directory(normalized, missingZip)
+    await zip_directory(normalized, completeZip)
+
+    const result = await auditChapterImages(
+      'gentleman',
+      [
+        [
+          { directory: download, role: 'download' },
+          { directory: archive, role: 'archive' },
+        ],
+      ],
+      { deleteMissingArchives: true, log() {} }
+    )
+
+    assert.deepEqual(result, {
+      checked: 3,
+      incomplete: 1,
+      marked: 0,
+      rebuilt: 1,
+      deleted: 0,
+      warnings: 0,
+      withoutCount: 0,
+      errors: 0,
+    })
+    assert.deepEqual(
+      (await readChapterPageFiles(missingZip, true)).map((file) => file.name).sort(),
+      ['001.jpg', '002.jpg']
+    )
+    assert.isTrue(fs.existsSync(completeZip))
+
+    const organized = path.join(root, 'organized')
+    await organizeGentlemanImages(rawBook, organized)
+    const archiveMetadata = path.join(path.dirname(missingZip), '.smanga')
+    fs.mkdirSync(archiveMetadata)
+    fs.copyFileSync(
+      path.join(organized, 'Book', '.smanga', 'meta.json'),
+      path.join(archiveMetadata, 'meta.json')
+    )
+    await zip_directory(normalized, missingZip)
+    const archiveOnly = await auditChapterImages(
+      'gentleman',
+      [[{ directory: archive, role: 'archive' }]],
+      {
+        deleteMissingArchives: true,
+        log() {},
+      }
+    )
+    assert.deepEqual(archiveOnly, {
+      checked: 2,
+      incomplete: 1,
+      marked: 0,
+      rebuilt: 0,
+      deleted: 1,
+      warnings: 0,
+      withoutCount: 0,
+      errors: 0,
+    })
+    assert.isFalse(fs.existsSync(missingZip))
+    assert.isTrue(fs.existsSync(completeZip))
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})

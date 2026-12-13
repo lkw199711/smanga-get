@@ -8,6 +8,8 @@ import { PassThroughScheduler } from '#services/scheduler'
 import { ToomicsChapterDownloader } from '#services/toomics/chapter-downloader'
 import { hasToomicsChapterUpdate, toomicsChapterExists } from '#services/toomics/local-chapters'
 import { getTestDataRoot } from '#tests/helpers/test_data_dir'
+import { writeChapterImageCount } from '#utils/chapter-meta'
+import { hasChapterRepair, markChapterForRepair } from '#utils/chapter-repair'
 
 test('Toomics retries a missing last page, resumes cached pages, and publishes only the full chapter', async ({
   assert,
@@ -20,6 +22,12 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     downloadPath: path.join(mangaFolder, 'Chapter 1'),
   }
   const cacheFolder = `${chapter.downloadPath}.downloading`
+  const metaFolder = path.join(mangaFolder, '.smanga')
+  const metaFile = path.join(metaFolder, 'meta.json')
+  const metadata = { name: chapter.chapterName, url: chapter.url }
+  const legacyChapter = { name: 'Old chapter', url: 'https://toomics.example.test/tc/chapter/old' }
+  const saveImageCount = (count: number) => writeChapterImageCount(metaFile, metadata, 'url', count)
+  const readChapters = () => JSON.parse(fs.readFileSync(metaFile, 'utf-8')).chapters
   const directRequests: string[] = []
   const completed: string[] = []
   const firstPage = Buffer.alloc(300, 1)
@@ -68,21 +76,27 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     })
 
   try {
-    fs.mkdirSync(chapter.downloadPath) // 旧版本遗留的空目录
+    fs.mkdirSync(metaFolder)
+    fs.writeFileSync(metaFile, JSON.stringify({ chapters: [legacyChapter, metadata] }))
+    fs.mkdirSync(chapter.downloadPath)
+    fs.writeFileSync(path.join(chapter.downloadPath, '00000.jpg'), 'previous original')
+    markChapterForRepair(chapter.downloadPath, 2)
     assert.isTrue(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
     await assert.rejects(async () => {
-      await newDownloader().downloadChapter(chapter)
+      await newDownloader().downloadChapter(chapter, saveImageCount)
     }, /缺少第 2 页.*等待续传/)
+    assert.deepEqual(readChapters(), [legacyChapter, metadata])
     assert.deepEqual(directRequests, [imageUrl(1), imageUrl(1)])
     assert.deepEqual(completed, [])
-    assert.deepEqual(fs.readdirSync(chapter.downloadPath), [])
+    assert.equal(fs.readFileSync(path.join(chapter.downloadPath, '00000.jpg'), 'utf-8'), 'previous original')
+    assert.isTrue(hasChapterRepair(chapter.downloadPath))
     assert.deepEqual(fs.readdirSync(path.join(cacheFolder, 'images')), ['00000.jpg'])
     assert.isTrue(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
-    assert.isFalse(toomicsChapterExists(mangaFolder, compressFolder, chapter.chapterName))
+    assert.isTrue(toomicsChapterExists(mangaFolder, compressFolder, chapter.chapterName))
 
     listTruncated = true
     await assert.rejects(async () => {
-      await newDownloader().downloadChapter(chapter)
+      await newDownloader().downloadChapter(chapter, saveImageCount)
     }, /缺少末页标记/)
     assert.deepEqual(fs.readdirSync(path.join(cacheFolder, 'images')), ['00000.jpg'])
 
@@ -94,7 +108,11 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
         lastPageAvailable = true
         signature++
       }
-      return { start: () => newDownloader().downloadChapter(chapter) }
+      return {
+        async start() {
+          await newDownloader().downloadChapter(chapter, saveImageCount)
+        },
+      }
     })
     queue.scheduler = new PassThroughScheduler()
     await queue.run()
@@ -102,10 +120,12 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     assert.lengthOf(directRequests, 3)
     assert.equal(directRequests[2], imageUrl(1))
     assert.deepEqual(completed, ['Chapter 1 下载完成'])
+    assert.deepEqual(readChapters(), [legacyChapter, { ...metadata, imageCount: 2 }])
     assert.deepEqual(fs.readdirSync(chapter.downloadPath).sort(), ['00000.jpg', '00001.jpg'])
     assert.deepEqual(fs.readFileSync(path.join(chapter.downloadPath, '00000.jpg')), firstPage)
     assert.deepEqual(fs.readFileSync(path.join(chapter.downloadPath, '00001.jpg')), lastPage)
     assert.isFalse(fs.existsSync(cacheFolder))
+    assert.isFalse(hasChapterRepair(chapter.downloadPath))
     assert.isFalse(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
   } finally {
     newPage.mock.restore()

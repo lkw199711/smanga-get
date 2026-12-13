@@ -5,8 +5,7 @@ import type { subsribeType } from '#type/index.js'
 import { write_log } from '#utils/index'
 import { repair_meta_queue, scan_broken_meta, clean_legacy_meta_dirs } from '../../start/init.js'
 import { normalizeImportedTasks } from '#api/task_import'
-
-type TaskTriggerType = 'toomics' | 'toptoon' | 'omegascans' | 'gentleman'
+import { imageAuditTasks, isImageAuditTask } from '#services/image-audit'
 
 function addSubscribeTasks(website: string) {
     const subscribes = subscribe_read()
@@ -94,7 +93,18 @@ export default class TasksController {
     }
 
     trigger({ request }: HttpContext) {
-        const { type } = request.all() as { type?: TaskTriggerType }
+        const { type } = request.all()
+
+        if (isImageAuditTask(type)) {
+            const { name } = imageAuditTasks[type]
+            const running = mangaTask.getRunning()
+            const alreadyQueued = mangaTask.get().some((task) => task.website === type) ||
+                (running?.status === 'running' && running.task.website === type)
+            if (alreadyQueued) return { code: 200, message: `${name}已在队列中`, count: 0 }
+
+            mangaTask.add({ website: type, id: 0, name, manual: true })
+            return { code: 200, message: `${name}已入队`, count: 1 }
+        }
 
         if (type === 'toomics') {
             // 由于简体中文 大陆地区漫画停更 暂不执行sc任务

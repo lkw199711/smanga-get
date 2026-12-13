@@ -1,0 +1,164 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import unzipper from 'unzipper'
+import { isGentlemanNamedCover } from '#utils/gentleman-archive-pages'
+import { minimumPageSize } from './toomics/chapter-cache.js'
+import { isImageFile } from '../utils/manga-image-names.mjs'
+
+export type PageFile = { name: string; size: number }
+type PageRange = [firstPage: number, lastPage: number]
+type AuditStatus = 'issue' | 'unverified' | 'verified'
+
+export function getPageFileNumber(name: string): number | undefined {
+  const base = path.posix.basename(name.replace(/\\/g, '/'))
+  const index = path.parse(base).name
+  if (!isImageFile(base) || !/^\d+$/.test(index)) return
+  const number = Number(index)
+  if (Number.isSafeInteger(number + 1)) return number
+}
+
+function getPageGaps(sorted: number[], first: number, last: number): PageRange[] {
+  const missing: PageRange[] = []
+  let next = first
+  for (const page of sorted) {
+    if (page > last) break
+    if (page > next) missing.push([next, page - 1])
+    next = page + 1
+  }
+  if (next <= last) missing.push([next, last])
+  return missing
+}
+
+export function checkNumberedPageFiles(
+  files: PageFile[],
+  expectedPages: number | null,
+  checkLeading = true
+) {
+  const pages = new Set<number>()
+  const duplicates = new Set<number>()
+  const smallPages = new Set<number>()
+  const nonEmptyPages = new Set<number>()
+
+  for (const { name, size } of files) {
+    const index = getPageFileNumber(name)
+    if (index === undefined) continue
+    const page = index + 1
+    if (pages.has(page)) duplicates.add(page)
+    if (size < minimumPageSize) smallPages.add(page)
+    if (size > 0) nonEmptyPages.add(page)
+    pages.add(page)
+  }
+
+  const numberedPages = [...pages].sort((a, b) => a - b)
+  // 只有已知总页数时，才能检查最后一张本地图之后的页。
+  const lastPage = expectedPages ?? numberedPages.at(-1) ?? 0
+  const firstPage = checkLeading ? 1 : (numberedPages[0] ?? 1)
+  const missingPages = getPageGaps(numberedPages, firstPage, lastPage)
+  const extraPages = numberedPages.filter((page) => page > lastPage)
+
+  const hasIssues = missingPages.length || extraPages.length || duplicates.size || smallPages.size
+  const status: AuditStatus = hasIssues
+    ? 'issue'
+    : expectedPages === null
+      ? 'unverified'
+      : 'verified'
+  return {
+    status,
+    localPages: pages.size,
+    expectedPages,
+    missingPages,
+    extraPages,
+    duplicatePages: [...duplicates].sort((a, b) => a - b),
+    smallPages: [...smallPages].sort((a, b) => a - b),
+    emptyPages: numberedPages.filter((page) => page <= lastPage && !nonEmptyPages.has(page)),
+  }
+}
+
+export function inspectPageFiles(files: PageFile[]) {
+  const names = new Set<string>()
+  const nonEmpty = new Set<string>()
+  const empty = new Map<string, string>()
+  const small = new Set<string>()
+  const duplicates = new Set<string>()
+  for (const file of files) {
+    const name = file.name.toLowerCase()
+    if (names.has(name)) duplicates.add(file.name)
+    names.add(name)
+    if (file.size === 0) empty.set(name, file.name)
+    else {
+      nonEmpty.add(name)
+      if (file.size < minimumPageSize) small.add(file.name)
+    }
+  }
+  return {
+    nonEmpty,
+    empty: [...empty.values()],
+    small: [...small],
+    duplicates: [...duplicates],
+  }
+}
+
+export function formatPageRanges(ranges: PageRange[]): string[] {
+  return ranges.map(([first, last]) => (first === last ? `${first}` : `${first}-${last}`))
+}
+
+/** Gentleman 的长编号含话号，按组核对已有首尾之间的页码。 */
+export function findGentlemanPageGaps(files: PageFile[]): string[] {
+  const groups = new Map<string, Set<number>>()
+  const schemes = new Set<string>()
+  for (const { name } of files) {
+    if (isGentlemanNamedCover(name)) continue
+    const stem = path.parse(name).name
+    const encoded = stem.match(/^(\d{3,6})(\d{3})(?:[a-z]|_[a-z][\w-]*)?$/i)
+    const legacy = stem.match(/^(\d{1,5}(?:-\d+)?)_(\d{1,5})[a-z]?$/i)
+    const plain = stem.match(/^(\d{1,3})(?:[a-z]|_[a-z][\w-]*)?$/i)
+    const grouped = encoded ?? legacy
+    const page = grouped?.[2] ?? plain?.[1]
+    if (page === undefined) return []
+
+    schemes.add(encoded ? 'encoded' : legacy ? 'legacy' : 'plain')
+    // 同一个目录混用不同编码时，不能假定各自的页码属于同一序列。
+    if (schemes.size > 1) return []
+    const group = grouped?.[1] ?? ''
+    const pages = groups.get(group) ?? new Set<number>()
+    pages.add(Number(page))
+    groups.set(group, pages)
+  }
+
+  const missing: string[] = []
+  for (const [group, pages] of groups) {
+    const sorted = [...pages].sort((a, b) => a - b)
+    const ranges = formatPageRanges(getPageGaps(sorted, sorted[0], sorted[sorted.length - 1]))
+    if (ranges.length > 0) {
+      missing.push(`${group ? `编号组 ${group} ` : ''}断号 ${ranges.join('、')}`)
+    }
+  }
+  return missing
+}
+
+export async function readChapterPageFiles(
+  chapterPath: string,
+  archive: boolean
+): Promise<PageFile[]> {
+  if (archive) {
+    const { files } = await unzipper.Open.file(chapterPath)
+    return files
+      .filter((file) => file.type === 'File' && isImageFile(file.path))
+      .filter(
+        (file) =>
+          !file.path.split(/[\\/]/).some((part) => part.startsWith('.') || part === '__MACOSX')
+      )
+      .map((file) => ({
+        name: path.posix.basename(file.path.replace(/\\/g, '/')),
+        size: file.uncompressedSize,
+      }))
+  }
+
+  const files: PageFile[] = []
+  for (const entry of await fs.readdir(chapterPath, { withFileTypes: true })) {
+    if (!entry.isFile() || entry.name.startsWith('.') || !isImageFile(entry.name)) continue
+    const stat = await fs.stat(path.join(chapterPath, entry.name))
+    files.push({ name: entry.name, size: stat.size })
+  }
+  return files
+}

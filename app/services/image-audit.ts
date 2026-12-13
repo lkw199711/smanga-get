@@ -1,0 +1,518 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import { randomUUID } from 'node:crypto'
+import { chapterDownloadSuffix, get_config, make_can_be_floder } from '#utils/index'
+import { appendImageAuditLog } from '#utils/image-audit-log'
+import { hasChapterRepair, markChapterForRepair } from '#utils/chapter-repair'
+import { zip_directory, zipFiles } from '#utils/zip'
+import { isGentlemanNamedCover, readGentlemanArchivePages } from '#utils/gentleman-archive-pages'
+import { isSameOrInside } from '../utils/manga-image-names.mjs'
+import {
+  checkNumberedPageFiles,
+  findGentlemanPageGaps,
+  formatPageRanges,
+  getPageFileNumber,
+  inspectPageFiles,
+  readChapterPageFiles,
+  type PageFile,
+} from './chapter-page-audit.js'
+
+export const imageAuditTasks = {
+  'toomics-image-audit': { site: 'toomics', name: 'Toomics 缺图检测' },
+  'omegascans-image-audit': { site: 'omegascans', name: 'OmegaScans 缺图检测' },
+  'gentleman-image-audit': { site: 'gentleman', name: 'Gentleman 缺图检测' },
+} as const
+
+export type ImageAuditSite = (typeof imageAuditTasks)[keyof typeof imageAuditTasks]['site']
+export type ImageAuditTask = keyof typeof imageAuditTasks
+
+export function isImageAuditTask(value: unknown): value is ImageAuditTask {
+  return typeof value === 'string' && Object.hasOwn(imageAuditTasks, value)
+}
+
+type AuditRoot = {
+  directory: string
+  role: 'download' | 'archive' | 'organized'
+  singleManga?: boolean
+}
+type Reporter = {
+  setTotal: (total: number) => void
+  report: (message: string) => void
+  message: (message: string) => void
+}
+type ChapterCounts = Map<string, number | null>
+type BookCounts = { counts: ChapterCounts; archivePages: Map<string, Set<string>> }
+type Book = BookCounts & { name: string; directory: string; root: AuditRoot }
+type Artifact = { book: Book; name: string; file: string; archive: boolean }
+type Expectation = number | Set<string>
+type ArchiveSource = string | Map<string, string>
+
+function normalizeName(name: string): string {
+  return process.platform === 'win32' ? name.toLowerCase() : name
+}
+
+export function configuredAuditLibraries(site: ImageAuditSite): AuditRoot[][] {
+  const keys = site === 'toomics' ? ['toomics-tc', 'toomics-sc', 'toomics-en', 'toomics'] : [site]
+  const groups: AuditRoot[][] = []
+  const seen = new Set<string>()
+  for (const key of keys) {
+    const config = get_config(key) ?? {}
+    const roots: AuditRoot[] = []
+    function add(directory: unknown, role: AuditRoot['role']) {
+      if (typeof directory !== 'string' || !directory.trim()) return
+      const resolved = path.resolve(directory)
+      if (roots.some((root) => normalizeName(root.directory) === normalizeName(resolved))) return
+      roots.push({ directory: resolved, role })
+    }
+    add(config.downloadPath, 'download')
+    add(config.compressPath, 'archive')
+    if (site === 'gentleman') add(config.organizePath, 'organized')
+    const identity = roots
+      .map((root) => normalizeName(root.directory))
+      .sort()
+      .join('\0')
+    if (roots.length && !seen.has(identity)) {
+      groups.push(roots)
+      seen.add(identity)
+    }
+  }
+  return groups
+}
+
+function metaFiles(mangaDirectory: string): string[] {
+  return [
+    path.join(mangaDirectory, '.smanga', 'meta.json'),
+    path.join(`${mangaDirectory}-smanga-info`, 'meta.json'),
+  ]
+}
+
+function isMissing(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === 'ENOENT'
+}
+
+async function readChapterCounts(
+  site: ImageAuditSite,
+  directory: string,
+  log: (message: string) => void
+): Promise<BookCounts | null> {
+  const counts: ChapterCounts = new Map()
+  const archivePages = new Map<string, Set<string>>()
+  for (const file of metaFiles(directory)) {
+    try {
+      const meta = JSON.parse(await fs.readFile(file, 'utf-8'))
+      if (
+        typeof meta?.website === 'string' &&
+        meta.website !== site &&
+        !(site === 'toomics' && meta.website.startsWith('toomics-'))
+      )
+        return null
+      if (site === 'gentleman') {
+        for (const [name, pages] of readGentlemanArchivePages(meta)) {
+          if (!archivePages.has(name)) archivePages.set(name, pages)
+        }
+      }
+      if (!Array.isArray(meta?.chapters)) continue
+      for (const chapter of meta.chapters) {
+        if (typeof chapter?.name !== 'string') continue
+        const imageCount = chapter.imageCount
+        if (!Number.isSafeInteger(imageCount) || imageCount <= 0) continue
+        const name = normalizeName(make_can_be_floder(chapter.name))
+        if (!name) continue
+        const existing = counts.get(name)
+        counts.set(name, existing === undefined || existing === imageCount ? imageCount : null)
+      }
+    } catch (error) {
+      if (!isMissing(error)) log(`无法读取元数据 ${file} (${error})`)
+    }
+  }
+  return { counts, archivePages }
+}
+
+async function listBooks(
+  site: ImageAuditSite,
+  roots: AuditRoot[],
+  log: (message: string) => void
+): Promise<Book[]> {
+  const books: Book[] = []
+  const seen = new Set<string>()
+  for (const configured of roots) {
+    try {
+      const directory = await fs.realpath(configured.directory)
+      if (seen.has(normalizeName(directory))) continue
+      seen.add(normalizeName(directory))
+      const root = { ...configured, directory }
+      const folders = root.singleManga
+        ? [directory]
+        : (await fs.readdir(directory, { withFileTypes: true }))
+            .filter(
+              (entry) =>
+                entry.isDirectory() &&
+                !entry.name.startsWith('.') &&
+                !entry.name.endsWith('-smanga-info')
+            )
+            .map((entry) => path.join(directory, entry.name))
+      for (const folder of folders) {
+        const metadata = await readChapterCounts(site, folder, log)
+        if (metadata)
+          books.push({
+            name: normalizeName(path.basename(folder)),
+            directory: folder,
+            root,
+            ...metadata,
+          })
+      }
+    } catch (error) {
+      log(`无法扫描目录 ${configured.directory} (${error})`)
+    }
+  }
+  return books
+}
+
+async function listArtifacts(book: Book): Promise<Artifact[]> {
+  const artifacts: Artifact[] = []
+  for (const entry of await fs.readdir(book.directory, { withFileTypes: true })) {
+    const archive = entry.isFile() && /\.zip$/i.test(entry.name)
+    if (!archive && !entry.isDirectory()) continue
+    const name = archive ? entry.name.slice(0, -4) : entry.name
+    if (
+      name.startsWith('.') ||
+      name.endsWith(chapterDownloadSuffix) ||
+      name.endsWith('-smanga-info') ||
+      name === '_extras'
+    )
+      continue
+    artifacts.push({
+      book,
+      name: normalizeName(name),
+      file: path.join(book.directory, entry.name),
+      archive,
+    })
+  }
+  return artifacts
+}
+
+function getDirectCount(artifact: Artifact, related: Book[]): number | undefined {
+  const own = artifact.book.counts.get(artifact.name)
+  if (own !== undefined) return own ?? undefined
+  const counts = new Set(
+    related.map((book) => book.counts.get(artifact.name)).filter((count) => count !== undefined)
+  )
+  const count = counts.values().next().value
+  return counts.size === 1 && typeof count === 'number' ? count : undefined
+}
+
+function comparePages(site: ImageAuditSite, files: PageFile[], expected?: Expectation) {
+  const { nonEmpty, empty, small, duplicates } = inspectPageFiles(files)
+  const actual = nonEmpty.size
+  const warnings: string[] = []
+  if (!files.length && expected === undefined) warnings.push('未发现图片文件')
+  if (empty.length) warnings.push(`0 字节图片 ${empty.join('、')}`)
+  if (small.length) warnings.push(`不足 250 字节的图片 ${small.join('、')}`)
+  if (duplicates.length) warnings.push(`重复图片文件名 ${duplicates.join('、')}`)
+
+  if (expected instanceof Set) {
+    const absent = [...expected].filter((name) => !nonEmpty.has(name.toLowerCase()))
+    const gaps = findGentlemanPageGaps(files)
+    warnings.push(...gaps)
+    return {
+      expected: expected.size,
+      actual: expected.size - absent.length,
+      missing: absent,
+      exact: absent.length === 0,
+      warnings,
+    }
+  }
+
+  if (site === 'gentleman') {
+    const gaps = findGentlemanPageGaps(files)
+    const missing =
+      expected === undefined
+        ? [
+            ...gaps,
+            ...empty.filter(
+              (name) => !isGentlemanNamedCover(name) && !nonEmpty.has(name.toLowerCase())
+            ),
+          ]
+        : actual < expected
+          ? [`少 ${expected - actual} 张`]
+          : []
+    if (expected !== undefined) {
+      warnings.push(...gaps)
+      if (actual > expected) warnings.push(`预期 ${expected} 张，本地 ${actual} 张`)
+    }
+    return {
+      expected,
+      actual,
+      missing,
+      exact: actual === expected && files.length === expected,
+      warnings,
+    }
+  }
+
+  const pageFiles = files.filter((file) => !isGentlemanNamedCover(file.name))
+  const numbered = pageFiles.filter((file) => getPageFileNumber(file.name) !== undefined)
+  const allNumbered = pageFiles.length === numbered.length
+  // 两个下载器的标准文件名从 00000 起；非标准编号只查已有首尾之间的断号。
+  const zeroBased = numbered.every((file) => /^\d{5,}\./.test(file.name))
+  const report = checkNumberedPageFiles(
+    numbered,
+    expected ?? null,
+    expected !== undefined || zeroBased
+  )
+  if (report.duplicatePages.length) warnings.push(`重复页码 ${report.duplicatePages.join('、')}`)
+
+  if (report.extraPages.length || !allNumbered) {
+    const observedGaps = formatPageRanges(
+      checkNumberedPageFiles(numbered, null, false).missingPages
+    )
+    if (observedGaps.length) warnings.push(`可识别页码中有断号 ${observedGaps.join('、')}`)
+    if (expected !== undefined) warnings.push(`编号与预期 ${expected} 张不一致`)
+    return {
+      expected,
+      actual,
+      missing: expected !== undefined && actual < expected ? [`少 ${expected - actual} 张`] : [],
+      exact: false,
+      warnings,
+    }
+  }
+  const ranges = formatPageRanges(report.missingPages)
+  const missing = ranges.length
+    ? [`${expected === undefined ? '断号' : '缺页'} ${ranges.join('、')}`]
+    : []
+  missing.push(...report.emptyPages.map((page) => `${page}（空文件）`))
+  return {
+    expected,
+    actual: report.localPages - report.emptyPages.length,
+    missing,
+    exact: !missing.length,
+    warnings,
+  }
+}
+
+export async function auditChapterImages(
+  site: ImageAuditSite,
+  libraries: AuditRoot[][],
+  options: { deleteMissingArchives: boolean; reporter?: Reporter; log?: (message: string) => void }
+) {
+  const log = (message: string) => (options.log ?? appendImageAuditLog)(`[${site}] ${message}`)
+  const summary = {
+    checked: 0,
+    incomplete: 0,
+    marked: 0,
+    rebuilt: 0,
+    deleted: 0,
+    warnings: 0,
+    withoutCount: 0,
+    errors: 0,
+  }
+  log(
+    `开始离线缺图检测，${options.deleteMissingArchives ? '标记缺图章节并处理缺图 ZIP' : '只报告结果'}`
+  )
+
+  const groups: Book[][] = []
+  function logReadError(message: string) {
+    summary.errors++
+    log(message)
+  }
+
+  if (!libraries.length) logReadError('没有配置可检查的下载目录或归档目录')
+  for (const roots of libraries) groups.push(await listBooks(site, roots, logReadError))
+  options.reporter?.setTotal(groups.reduce((total, group) => total + group.length, 0))
+  const inspected = new Set<string>()
+
+  async function check(
+    artifact: Artifact,
+    expected?: Expectation,
+    source?: ArchiveSource
+  ): Promise<'counted' | 'local' | undefined> {
+    if (inspected.has(normalizeName(artifact.file))) return
+    inspected.add(normalizeName(artifact.file))
+    try {
+      const realFile = await fs.realpath(artifact.file)
+      const before = await fs.lstat(artifact.file)
+      if (
+        !isSameOrInside(realFile, artifact.book.root.directory) ||
+        (artifact.archive ? !before.isFile() : !before.isDirectory())
+      ) {
+        throw new Error('扫描对象已变化或位于配置目录之外')
+      }
+      const files = await readChapterPageFiles(artifact.file, artifact.archive)
+      const result = comparePages(site, files, expected)
+      summary.checked++
+      if (expected === undefined) summary.withoutCount++
+      if (result.warnings.length > 0) {
+        summary.warnings++
+        log(`图片异常 ${artifact.file} | ${result.warnings.join('，')}`)
+      }
+      if (result.missing.length === 0) {
+        if (!artifact.archive && hasChapterRepair(artifact.file)) return
+        if (expected !== undefined) return result.exact ? 'counted' : undefined
+        if (files.length && result.warnings.length === 0) return 'local'
+        return
+      }
+
+      summary.incomplete++
+      log(
+        `缺图 ${artifact.file} | ${result.expected === undefined ? '总页数未知' : `预期 ${result.expected} 张`}，本地 ${result.actual} 张 | ${result.missing.join('、')}`
+      )
+      if (!options.deleteMissingArchives) return
+      if (!artifact.archive) {
+        if (
+          artifact.book.root.role === 'download' &&
+          !(expected instanceof Set) &&
+          markChapterForRepair(artifact.file, result.expected)
+        ) {
+          summary.marked++
+          log(`已标记待修复章节 ${artifact.file}`)
+        }
+        return
+      }
+
+      async function ensureUnchanged() {
+        const now = await fs.lstat(artifact.file)
+        if (
+          !now.isFile() ||
+          before.ino !== now.ino ||
+          before.dev !== now.dev ||
+          before.size !== now.size ||
+          before.mtimeMs !== now.mtimeMs ||
+          (await fs.realpath(artifact.file)) !== realFile
+        ) {
+          throw new Error('ZIP 在检查期间发生变化，无法确认当前文件缺图')
+        }
+      }
+
+      if (source) {
+        const temporary = `${artifact.file}.${randomUUID()}.tmp`
+        try {
+          if (typeof source === 'string') await zip_directory(source, temporary)
+          else await zipFiles(source, temporary)
+          const rebuiltFiles = await readChapterPageFiles(temporary, true)
+          const rebuilt = comparePages(site, rebuiltFiles, expected)
+          if (
+            rebuilt.missing.length ||
+            (expected !== undefined
+              ? !rebuilt.exact
+              : !rebuiltFiles.length || rebuilt.warnings.length > 0)
+          ) {
+            throw new Error('重新压缩的图片未通过完整性检查')
+          }
+          if (source instanceof Map || expected === undefined) {
+            const rebuiltNames = inspectPageFiles(rebuiltFiles).nonEmpty
+            if ([...inspectPageFiles(files).nonEmpty].some((name) => !rebuiltNames.has(name))) {
+              throw new Error('整理映射未覆盖 ZIP 中原有的图片')
+            }
+          }
+          await ensureUnchanged()
+          await fs.rename(temporary, artifact.file)
+          summary.rebuilt++
+          log(`已用完整原图重新压缩 ZIP ${artifact.file}`)
+        } finally {
+          await fs.rm(temporary, { force: true })
+        }
+        return
+      }
+      await ensureUnchanged()
+      await fs.unlink(artifact.file)
+      summary.deleted++
+      log(`已删除缺图 ZIP ${artifact.file}`)
+    } catch (error) {
+      summary.errors++
+      log(`无法检查或处理 ${artifact.file} (${error})`)
+    }
+  }
+
+  for (const books of groups) {
+    const projected = new Map<string, Map<string, Map<string, string>>>()
+    const completeDirectories = new Map<string, string>()
+    const pendingDirectories: Artifact[] = []
+    const archives: Artifact[] = []
+    const byName = new Map<string, Book[]>()
+    const sourceKey = (artifact: Artifact) => `${artifact.book.name}\0${artifact.name}`
+    const useProjection = (artifact: Artifact) =>
+      site === 'gentleman' &&
+      artifact.book.root.role !== 'download' &&
+      /^\d+(?:-\d+)?$/.test(artifact.name)
+    for (const book of books) {
+      const related = byName.get(book.name) ?? []
+      related.push(book)
+      byName.set(book.name, related)
+    }
+    for (const book of books) {
+      options.reporter?.message(`正在检查 ${path.basename(book.directory)}`)
+      const verifiedSources = new Set<string>()
+      try {
+        for (const artifact of await listArtifacts(book)) {
+          if (artifact.archive) {
+            archives.push(artifact)
+            continue
+          }
+          // 整理后的数字话号可能是合并下载章节的一部分，不能套用原章节总页数。
+          if (useProjection(artifact)) {
+            pendingDirectories.push(artifact)
+            continue
+          }
+          const count = getDirectCount(artifact, byName.get(book.name) ?? [])
+          const verified = await check(artifact, book.archivePages.get(artifact.name) ?? count)
+          if (verified) {
+            completeDirectories.set(sourceKey(artifact), artifact.file)
+            if (verified === 'counted' && site === 'gentleman' && book.root.role === 'download') {
+              verifiedSources.add(artifact.file)
+            }
+          }
+        }
+        if (verifiedSources.size && books.some((item) => item.root.role !== 'download')) {
+          const { getGentlemanArchiveFiles } = await import('./gentleman-organize.js')
+          for (const [name, pages] of getGentlemanArchiveFiles(book.directory, verifiedSources)) {
+            projected.set(normalizeName(name), pages)
+          }
+        }
+      } catch (error) {
+        summary.errors++
+        log(`无法检查 ${book.directory} (${error})`)
+      }
+      options.reporter?.report(`${path.basename(book.directory)} 检查完成`)
+    }
+    const projectedFiles = (artifact: Artifact) =>
+      projected.get(artifact.book.name)?.get(artifact.name)
+    const expectedProjected = (artifact: Artifact) => {
+      const files = projectedFiles(artifact)
+      return (
+        artifact.book.archivePages.get(artifact.name) ?? (files ? new Set(files.keys()) : undefined)
+      )
+    }
+    for (const artifact of pendingDirectories) {
+      if (await check(artifact, expectedProjected(artifact))) {
+        completeDirectories.set(sourceKey(artifact), artifact.file)
+      }
+    }
+    for (const artifact of archives) {
+      const mapped = useProjection(artifact) || artifact.book.archivePages.has(artifact.name)
+      const expected = mapped
+        ? expectedProjected(artifact)
+        : getDirectCount(artifact, byName.get(artifact.book.name) ?? [])
+      const source =
+        completeDirectories.get(sourceKey(artifact)) ??
+        (mapped ? projectedFiles(artifact) : undefined)
+      await check(artifact, expected, source)
+    }
+  }
+  const result = `已检查 ${summary.checked}，缺图 ${summary.incomplete}，待修复标记 ${summary.marked}，重建 ZIP ${summary.rebuilt}，删除 ZIP ${summary.deleted}，有图片异常 ${summary.warnings}，总页数未核对 ${summary.withoutCount}，错误 ${summary.errors}`
+  log(result)
+  options.reporter?.message(result)
+  return summary
+}
+
+export class ImageAuditTaskService {
+  constructor(
+    private site: ImageAuditSite,
+    private reporter: Reporter
+  ) {}
+
+  async start(): Promise<void> {
+    await auditChapterImages(this.site, configuredAuditLibraries(this.site), {
+      deleteMissingArchives: true,
+      reporter: this.reporter,
+    })
+  }
+}

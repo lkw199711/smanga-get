@@ -14,7 +14,8 @@ import { get_config, make_can_be_floder, set_config, dataRoot, write_json, write
 import MangaResult from '#models/manga_result'
 import ToomicsAll from '#services/toomics-all'
 import ToomicsDayUpdate from '#services/toomics-update'
-import { hasToomicsChapterUpdate } from '#services/toomics/local-chapters'
+import { hasToomicsChapterUpdate, resolveToomicsSite } from '#services/toomics/local-chapters'
+import { pendingChapterRepairs } from '#utils/chapter-repair'
 let subsribeCron: any = { stop: () => { } }
 let toomicsScAllCoversCron: any = { stop: () => { } }
 let toomicsTcAllCoversCron: any = { stop: () => { } }
@@ -142,13 +143,7 @@ function hasChapterUpdate(mangaName: string, chapterCount: number, website: stri
   // 修复模式：强制所有任务入队，用于补全损坏的 meta.json
   // if (process.env.FORCE_CHAPTER_UPDATE === '1') return true
   // 从 URL 推断语言标签，匹配实际下载目录（与 Toomics 构造器一致）
-  let configKey = website
-  if (url) {
-    if (/\/tc\//.test(url)) configKey = 'toomics-tc'
-    else if (/\/en\//.test(url)) configKey = 'toomics-en'
-    else if (/\/sc\//.test(url)) configKey = 'toomics-sc'
-    else configKey = 'toomics-tc'
-  }
+  const configKey = resolveToomicsSite(url, undefined, website)
 
   const config = get_config(configKey) || {}
   const downloadPath = config?.downloadPath || ''
@@ -329,6 +324,13 @@ async function shouldSkipSubscription(item: subsribeType): Promise<boolean> {
 
   const config = get_config()
   const siteConfig = config?.[item.website]
+  const downloadConfig = item.website === 'toomics' || item.website.startsWith('toomics-')
+    ? config?.[resolveToomicsSite(item.url, item.langTag, item.website)]
+    : siteConfig
+  if (downloadConfig?.downloadPath && item.name &&
+      pendingChapterRepairs(path.join(downloadConfig.downloadPath, make_can_be_floder(item.name))).size > 0) {
+    return false
+  }
   const skipDays = Number(siteConfig?.skipDays || 0)
   if (skipDays <= 0) return false
 

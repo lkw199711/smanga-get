@@ -13,6 +13,7 @@ import { PassThroughScheduler } from '#services/scheduler'
 import { getTestDataRoot } from '#tests/helpers/test_data_dir'
 import { assertGentlemanDownloadResult } from '#tests/helpers/download_assertions'
 import { get_config, set_config } from '#utils/index'
+import { hasChapterRepair, markChapterForRepair } from '#utils/chapter-repair'
 
 test.group('Gentleman image download', (group) => {
   const root = path.join(getTestDataRoot(), 'unit', 'gentleman-image-download')
@@ -247,6 +248,10 @@ test.group('Gentleman image download', (group) => {
     }
 
     const chapter = { name: 'Detail Page Test 1話', url: chapterUrl, imageNum: 2, images: [] }
+    const chapterPath = path.join(downloadPath, 'Detail Page Test', chapter.name)
+    fs.mkdirSync(chapterPath)
+    fs.writeFileSync(path.join(chapterPath, 'old.jpg'), 'previous original')
+    markChapterForRepair(chapterPath, 2)
     try {
       await (service as any).download_chapter_images(chapter)
     } finally {
@@ -261,10 +266,20 @@ test.group('Gentleman image download', (group) => {
       'https://img5.qy0.ru/data/1/1/001.jpg?verify=111--first',
       'https://img5.qy0.ru/data/1/1/002.jpg?verify=222--second',
     ])
-    const chapterPath = path.join(downloadPath, 'Detail Page Test', chapter.name)
     assert.equal(fs.readFileSync(path.join(chapterPath, '001.jpg'), 'utf-8'), 'first')
     assert.equal(fs.readFileSync(path.join(chapterPath, '002.jpg'), 'utf-8'), 'second')
+    assert.isFalse(fs.existsSync(path.join(chapterPath, 'old.jpg')))
+    assert.isFalse(hasChapterRepair(chapterPath))
     assert.isFalse(fs.existsSync(`${chapterPath}.downloading`))
+    const metadata = JSON.parse(
+      fs.readFileSync(path.join(downloadPath, 'Detail Page Test', '.smanga', 'meta.json'), 'utf-8')
+    )
+    assert.equal(metadata.chapters[0].imageCount, 2)
+    await service.organize_files()
+    const archivedMetadata = JSON.parse(
+      fs.readFileSync(path.join(organizePath, 'Detail Page Test', '.smanga', 'meta.json'), 'utf-8')
+    )
+    assert.deepEqual(archivedMetadata.chapters, metadata.chapters)
     assert.isNull(
       gentlemanBrowser.take_image_buffer('https://img5.qy0.ru/data/1/1/002.jpg?verify=222--second')
     )
@@ -312,7 +327,6 @@ test.group('Gentleman image download', (group) => {
     const chapter = {
       name: 'Direct Buffer Fallback 1話',
       url: 'https://www.wnacg.ru/photos-index-aid-2.html',
-      imageNum: 1,
       images: [],
     }
     try {
@@ -327,6 +341,13 @@ test.group('Gentleman image download', (group) => {
     assert.equal(directReferer, viewUrl)
     assert.isTrue(cacheDisabled)
     assert.deepEqual(chapter.images, [imageUrl])
+    const metadata = JSON.parse(
+      fs.readFileSync(
+        path.join(downloadPath, 'Direct Buffer Fallback', '.smanga', 'meta.json'),
+        'utf-8'
+      )
+    )
+    assert.deepEqual(metadata.chapters, [{ name: chapter.name, url: chapter.url, imageCount: 1 }])
   })
 
   test('replaces the detail page after 58 loads', async ({ assert }) => {
@@ -882,6 +903,7 @@ test.group('Gentleman image download', (group) => {
       fs.mkdirSync(source)
       fs.writeFileSync(path.join(source, '001001.jpg'), 'page one')
       fs.writeFileSync(path.join(source, '002001.jpg'), 'page two')
+      ;(service as any).write_meta(chapter, 2)
     }
 
     const archive = path.join(organizePath, name)
@@ -904,6 +926,7 @@ test.group('Gentleman image download', (group) => {
         fs.readFileSync(path.join(archive, '.smanga', 'meta.json'), 'utf8')
       )
       assert.equal(archiveMeta.chapters[0].imageNum, 2)
+      assert.equal(archiveMeta.chapters[0].imageCount, 2)
       assert.equal(fs.readFileSync(path.join(source, '002001.jpg'), 'utf8'), 'page two')
 
       await service.start()

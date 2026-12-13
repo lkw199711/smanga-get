@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import fs from 'fs';
 import path from 'path';
 import { createRequire } from 'module'
+import { pendingChapterRepairs } from '#utils/chapter-repair'
 import { s_delete, copy_folder, read_json, end_app, get_config, chapterDownloadSuffix } from "#utils/index";
 const require = createRequire(import.meta.url)
 const archiver = require('archiver');
@@ -141,6 +142,7 @@ function zip_jpg(sourceDir: string, outputPath: string) {
 
 async function zipAndRemoveFolders(sourceDir: string, outputPath: string) {
   try {
+    const repairs = pendingChapterRepairs(sourceDir)
     // 读取目录内容
     const items = fs.readdirSync(sourceDir, { withFileTypes: true });
 
@@ -154,7 +156,7 @@ async function zipAndRemoveFolders(sourceDir: string, outputPath: string) {
 
     // 处理每个子文件夹
     for (const item of items) {
-      if (item.isDirectory() && item.name.endsWith(chapterDownloadSuffix)) continue
+      if (item.isDirectory() && (item.name.endsWith(chapterDownloadSuffix) || repairs.has(item.name))) continue
 
       // 文件直接复制
       if (!item.isDirectory()) {

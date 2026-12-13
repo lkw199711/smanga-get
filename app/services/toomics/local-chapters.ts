@@ -1,6 +1,13 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { chapterDownloadSuffix } from '#utils/index'
+import { chapterRepairFolder, pendingChapterRepairs } from '#utils/chapter-repair'
+
+export function resolveToomicsSite(url?: string, language?: string, website?: string): string {
+  const tag =
+    language || url?.match(/\/(sc|tc|en)\//)?.[1] || website?.match(/^toomics-(sc|tc|en)$/)?.[1]
+  return `toomics-${tag === 'sc' || tag === 'en' ? tag : 'tc'}`
+}
 
 export function toomicsChapterExists(
   mangaFolder: string,
@@ -17,9 +24,15 @@ export function toomicsChapterExists(
 }
 
 export function hasPendingToomicsChapters(mangaFolder: string, compressFolder: string): boolean {
+  if (pendingChapterRepairs(mangaFolder).size > 0) return true
   if (!fs.existsSync(mangaFolder)) return false
   return fs.readdirSync(mangaFolder, { withFileTypes: true }).some((entry) => {
-    if (!entry.isDirectory() || !entry.name.endsWith(chapterDownloadSuffix)) return false
+    if (
+      !entry.isDirectory() ||
+      entry.name === chapterRepairFolder ||
+      !entry.name.endsWith(chapterDownloadSuffix)
+    )
+      return false
     const chapterName = entry.name.slice(0, -chapterDownloadSuffix.length)
     return !toomicsChapterExists(mangaFolder, compressFolder, chapterName)
   })

@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { chapterDownloadSuffix, write_log } from '#utils/index'
+import { publishChapterDirectory } from '#utils/chapter-repair'
 
 export const minimumPageSize = 250
 
@@ -71,10 +72,8 @@ export class ToomicsChapterCache {
     fs.renameSync(temporaryPath, this.imagePath(index))
   }
 
-  publish(): void {
-    // 旧版本可能已创建空的正式章节目录，非空目录由 rmdirSync 保留。
-    if (fs.existsSync(this.chapterPath)) fs.rmdirSync(this.chapterPath)
-    fs.renameSync(this.imagesFolder, this.chapterPath)
+  publish(imageCount: number, beforePublish?: () => void): void {
+    publishChapterDirectory(this.imagesFolder, this.chapterPath, imageCount, beforePublish)
     try {
       fs.rmSync(this.folder, { recursive: true, force: true })
     } catch (error) {

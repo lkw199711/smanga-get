@@ -11,7 +11,12 @@ import {
   parseEncodedImageName,
   resolveOutputMangaIdentity,
 } from '../utils/manga-image-names.mjs'
-import { write_log } from '#utils/index'
+import { read_json, write_log } from '#utils/index'
+import { writeMangaMetadata } from '#utils/chapter-meta'
+import { pendingChapterRepairs } from '#utils/chapter-repair'
+import { isGentlemanNamedCover, readGentlemanArchivePages } from '#utils/gentleman-archive-pages'
+
+export { isGentlemanNamedCover } from '#utils/gentleman-archive-pages'
 
 const nameOptions = { prefixDigits: 'auto', chapterDigits: 3, pageDigits: 3 } as const
 const encodedPattern = createNamePattern(nameOptions.chapterDigits, nameOptions.pageDigits)
@@ -20,16 +25,6 @@ const legacyPattern = /^(\d{1,5}(?:-\d+)?)_(\d[^_.]*)/
 const pagePattern = /^\d{1,5}(?:[^\d].*)?$/
 const standardFormat = { prefixDigits: 0, pattern: encodedPattern }
 const noPrefixOffsets = { offsets: new Map<string, number>() }
-
-export function isGentlemanNamedCover(name: string): boolean {
-  const stem = path.parse(name).name
-  return (
-    isImageFile(name) &&
-    /cover|logo/i.test(stem) &&
-    !encodedPattern.test(stem) &&
-    !zeroSpecialPattern.test(stem)
-  )
-}
 
 function compareNames(left: string, right: string): number {
   return left.localeCompare(right, 'en', { numeric: true }) || left.localeCompare(right, 'en')
@@ -162,14 +157,16 @@ async function archiveCovers(
   }
 }
 
-export async function organizeGentlemanImages(mangaDir: string, outputDir: string) {
+function groupArchiveSources(mangaDir: string) {
   const sources = [readSource(mangaDir, true)]
+  const repairs = pendingChapterRepairs(mangaDir)
   const entries = fs
     .readdirSync(mangaDir, { withFileTypes: true })
     .sort((left, right) => compareNames(left.name, right.name))
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name.endsWith('.downloading'))
       continue
+    if (repairs.has(entry.name)) continue
     sources.push(readSource(path.join(mangaDir, entry.name), false))
   }
 
@@ -177,33 +174,149 @@ export async function organizeGentlemanImages(mangaDir: string, outputDir: strin
   for (const source of sources) {
     if (source.imageFiles.length === 0) continue
     const { outputMangaName } = resolveOutputMangaIdentity(mangaDir, [source.encodedSource])
-    const archive = path.resolve(outputDir, outputMangaName)
-    const archiveSources = archives.get(archive) ?? []
+    const archiveSources = archives.get(outputMangaName) ?? []
     archiveSources.push(source)
-    archives.set(archive, archiveSources)
+    archives.set(outputMangaName, archiveSources)
   }
+  return archives
+}
 
-  for (const [archive, archiveSources] of archives) {
+type ArchiveSource = ReturnType<typeof readSource>
+
+function getChapterMaps(archiveSources: ArchiveSource[]) {
+  // 同一版本的来源可能分别存放不同分部，需一起计算话号偏移。
+  const sourcesByPrefix = new Map<number, ArchiveSource[]>()
+  for (const source of archiveSources) {
+    const sameFormat = sourcesByPrefix.get(source.format.prefixDigits) ?? []
+    sameFormat.push(source)
+    sourcesByPrefix.set(source.format.prefixDigits, sameFormat)
+  }
+  return new Map(
+    [...sourcesByPrefix].map(([prefixDigits, sameFormat]) => [
+      prefixDigits,
+      buildSequentialPrefixChapterMap(
+        sameFormat.map((source) => source.encodedSource),
+        sameFormat[0].format
+      ),
+    ])
+  )
+}
+
+function getArchiveImage(
+  source: ArchiveSource,
+  image: path.ParsedPath,
+  chapterMap: ReturnType<typeof buildSequentialPrefixChapterMap> | typeof noPrefixOffsets
+) {
+  if (isGentlemanNamedCover(image.base)) return { kind: 'cover' } as const
+
+  const encoded =
+    parseEncodedImageName(image.name, source.format, chapterMap, nameOptions.chapterDigits) ??
+    parseEncodedImageName(image.name, standardFormat, noPrefixOffsets, nameOptions.chapterDigits)
+  const legacy = image.name.match(legacyPattern)
+  if (!encoded && !legacy && zeroSpecialPattern.test(image.name))
+    return { kind: 'special' } as const
+
+  const plain = source.encodedSource.imageFiles.length === 0 && pagePattern.test(image.name)
+  const chapter = encoded?.chapter ?? legacy?.[1] ?? (plain ? source.singleChapter : null)
+  if (!chapter) return { kind: 'extra' } as const
+
+  const page = encoded ? `${encoded.page}${encoded.suffix}` : (legacy?.[2] ?? image.name)
+  return { kind: 'page', chapter, fileName: `${page}${image.ext}` } as const
+}
+
+function projectVerifiedPages(
+  sources: ArchiveSource[],
+  verifiedSources: Set<string>,
+  maps: ReturnType<typeof getChapterMaps>
+) {
+  const chapters = new Map<string, Map<string, string>>()
+  for (const source of sources) {
+    if (!verifiedSources.has(source.directory)) continue
+    const chapterMap = maps.get(source.format.prefixDigits) ?? noPrefixOffsets
+    for (const image of source.imageFiles) {
+      const target = getArchiveImage(source, image, chapterMap)
+      if (target.kind !== 'page') continue
+      const pages = chapters.get(target.chapter) ?? new Map<string, string>()
+      if (!pages.has(target.fileName))
+        pages.set(target.fileName, path.join(source.directory, image.base))
+      chapters.set(target.chapter, pages)
+    }
+  }
+  return chapters
+}
+
+/** 只投影已用源章节 imageCount 核实完整的下载目录。 */
+export function getGentlemanArchiveFiles(mangaDir: string, verifiedSources: Set<string>) {
+  const expected = new Map<string, Map<string, Map<string, string>>>()
+  for (const [name, sources] of groupArchiveSources(mangaDir)) {
+    // 未核验分部的起止话号可能已变化，无法据此重建旧归档的顺延编号。
+    const uncertainPrefixes = new Set(
+      sources
+        .filter(
+          (source) => source.format.prefixDigits > 0 && !verifiedSources.has(source.directory)
+        )
+        .map((source) => source.format.prefixDigits)
+    )
+    const stable = new Set(
+      sources
+        .filter(
+          (source) =>
+            verifiedSources.has(source.directory) &&
+            !uncertainPrefixes.has(source.format.prefixDigits)
+        )
+        .map((source) => source.directory)
+    )
+    const chapters = projectVerifiedPages(sources, stable, getChapterMaps(sources))
+    if (chapters.size) expected.set(name, chapters)
+  }
+  return expected
+}
+
+function readMetadata(file: string) {
+  try {
+    return fs.existsSync(file) ? read_json(file) : null
+  } catch (error) {
+    write_log(`[gentleman] 无法读取归档页数 ${file}: ${error}`)
+    return null
+  }
+}
+
+function getVerifiedSources(mangaDir: string, sources: ArchiveSource[], chapters: unknown) {
+  const verified = new Set<string>()
+  if (!Array.isArray(chapters)) return verified
+  const expected = new Map(
+    chapters
+      .filter((chapter) => Number.isSafeInteger(chapter?.imageCount) && chapter.imageCount > 0)
+      .map((chapter) => [chapter.name, chapter.imageCount])
+  )
+  for (const source of sources) {
+    if (
+      source.directory === mangaDir ||
+      expected.get(path.basename(source.directory)) !== source.imageFiles.length
+    )
+      continue
+    if (
+      source.imageFiles.every(
+        (image) =>
+          fs.statSync(path.join(source.directory, image.base), { throwIfNoEntry: false })?.size
+      )
+    ) {
+      verified.add(source.directory)
+    }
+  }
+  return verified
+}
+
+export async function organizeGentlemanImages(mangaDir: string, outputDir: string) {
+  const sourceMeta = path.join(mangaDir, '.smanga')
+  const metadata = readMetadata(path.join(sourceMeta, 'meta.json'))
+  for (const [name, archiveSources] of groupArchiveSources(mangaDir)) {
+    const archive = path.resolve(outputDir, name)
     if (isSameOrInside(archive, mangaDir) || isSameOrInside(mangaDir, archive)) {
       throw new Error(`[gentleman] 整理目录不能与下载目录重叠: ${archive}`)
     }
 
-    // 同一版本的各个来源可能分别存放不同分部，需要一起计算话号偏移。
-    const sourcesByPrefix = new Map<number, typeof archiveSources>()
-    for (const source of archiveSources) {
-      const sameFormat = sourcesByPrefix.get(source.format.prefixDigits) ?? []
-      sameFormat.push(source)
-      sourcesByPrefix.set(source.format.prefixDigits, sameFormat)
-    }
-    const chapterMaps = new Map(
-      [...sourcesByPrefix].map(([prefixDigits, sameFormat]) => [
-        prefixDigits,
-        buildSequentialPrefixChapterMap(
-          sameFormat.map((source) => source.encodedSource),
-          sameFormat[0].format
-        ),
-      ])
-    )
+    const chapterMaps = getChapterMaps(archiveSources)
     const pagesByChapter = new Map<string, string[]>()
     const specialCovers: string[] = []
     let namedCover: string | undefined
@@ -214,36 +327,25 @@ export async function organizeGentlemanImages(mangaDir: string, outputDir: strin
       let recognized = false
       for (const image of source.imageFiles) {
         const file = path.join(source.directory, image.base)
-        if (isGentlemanNamedCover(image.base)) {
+        const target = getArchiveImage(source, image, chapterMap)
+        if (target.kind === 'cover') {
           namedCover = file
           recognized = true
           continue
         }
 
-        const encoded =
-          parseEncodedImageName(image.name, source.format, chapterMap, nameOptions.chapterDigits) ??
-          parseEncodedImageName(
-            image.name,
-            standardFormat,
-            noPrefixOffsets,
-            nameOptions.chapterDigits
-          )
-        const legacy = image.name.match(legacyPattern)
-        if (!encoded && !legacy && zeroSpecialPattern.test(image.name)) {
+        if (target.kind === 'special') {
           specialCovers.push(file)
           recognized = true
           continue
         }
 
-        const plain = source.encodedSource.imageFiles.length === 0 && pagePattern.test(image.name)
-        const chapter = encoded?.chapter ?? legacy?.[1] ?? (plain ? source.singleChapter : null)
-        if (!chapter) {
+        if (target.kind === 'extra') {
           extras.push(file)
           continue
         }
 
-        const page = encoded ? `${encoded.page}${encoded.suffix}` : (legacy?.[2] ?? image.name)
-        const pageName = `${page}${image.ext}`
+        const { chapter, fileName: pageName } = target
         let pages = pagesByChapter.get(chapter)
         if (!pages) {
           await fs.promises.mkdir(path.join(archive, chapter), { recursive: true })
@@ -262,9 +364,23 @@ export async function organizeGentlemanImages(mangaDir: string, outputDir: strin
     }
 
     if (pagesByChapter.size === 0 && !namedCover && specialCovers.length === 0) continue
-    const sourceMeta = path.join(mangaDir, '.smanga')
     if (fs.existsSync(sourceMeta)) {
-      await fs.promises.cp(sourceMeta, path.join(archive, '.smanga'), { recursive: true })
+      const targetMeta = path.join(archive, '.smanga')
+      const metaFile = path.join(targetMeta, 'meta.json')
+      const expected = readGentlemanArchivePages(readMetadata(metaFile))
+      const verified = getVerifiedSources(mangaDir, archiveSources, metadata?.chapters)
+      for (const [chapter, files] of projectVerifiedPages(archiveSources, verified, chapterMaps)) {
+        expected.set(chapter, new Set([...(expected.get(chapter) ?? []), ...files.keys()]))
+      }
+      await fs.promises.cp(sourceMeta, targetMeta, { recursive: true })
+      if (metadata && expected.size) {
+        const archiveChapters = [...expected].map(([chapter, names]) => ({
+          name: chapter,
+          imageCount: names.size,
+          pages: [...names],
+        }))
+        writeMangaMetadata(metaFile, { ...metadata, archiveChapters })
+      }
     }
     await archiveCovers(archive, namedCover, specialCovers, pagesByChapter)
   }

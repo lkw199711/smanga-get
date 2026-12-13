@@ -9,6 +9,8 @@ import {
   localChapterExists,
 } from '#services/omegascans_local'
 import { getTestDataRoot } from '#tests/helpers/test_data_dir'
+import { writeChapterImageCount } from '#utils/chapter-meta'
+import { hasChapterRepair, markChapterForRepair } from '#utils/chapter-repair'
 import { get_config, set_config } from '#utils/index'
 
 test.group('OmegaScans local chapters', (group) => {
@@ -114,7 +116,12 @@ test.group('OmegaScans local chapters', (group) => {
     set_config({
       omegascans: { ...originalConfig, downloadPath, compressPath, e2eFastMode: true },
     })
-    const chapter = { name: 'Chapter 1', slug: 'chapter-1' }
+    const chapter = { id: 1, name: 'Chapter 1', slug: 'chapter-1' }
+    const metaFile = path.join(mangaFolder, '.smanga', 'meta.json')
+    const legacyChapter = { id: 2, name: 'Chapter 2' }
+    fs.writeFileSync(metaFile, JSON.stringify({ chapters: [chapter, legacyChapter] }))
+    const saveImageCount = (count: number) => writeChapterImageCount(metaFile, chapter, 'id', count)
+    const readChapters = () => JSON.parse(fs.readFileSync(metaFile, 'utf-8')).chapters
     const chapterPath = path.join(mangaFolder, chapter.name)
     const temporaryPath = `${chapterPath}.downloading`
     const chapterZip = path.join(mangaCompressFolder, `${chapter.name}.zip`)
@@ -150,29 +157,39 @@ test.group('OmegaScans local chapters', (group) => {
     const originalSaveCookie = omegascansBrowser.save_cookie
     omegascansBrowser.save_cookie = async () => {}
     try {
+      fs.mkdirSync(chapterPath)
+      fs.writeFileSync(path.join(chapterPath, 'old.jpg'), 'previous original')
+      markChapterForRepair(chapterPath, 2)
       const service = createService()
       await assert.rejects(async () => {
-        await service.download_chapter(chapter)
+        await service.download_chapter(chapter, saveImageCount)
       }, /第 2\/2 张图片下载失败/)
+      assert.deepEqual(readChapters(), [chapter, legacyChapter])
       assert.deepEqual(imageRequests, [firstUrl, secondUrl, secondUrl, secondUrl])
       assert.isTrue(fs.existsSync(temporaryPath))
-      assert.isFalse(fs.existsSync(chapterPath))
+      assert.equal(fs.readFileSync(path.join(chapterPath, 'old.jpg'), 'utf-8'), 'previous original')
+      assert.isTrue(hasChapterRepair(chapterPath))
       assert.isTrue(await service.check_update())
       await service.compress_manga()
       assert.deepEqual(fs.readdirSync(mangaCompressFolder), ['.smanga'])
 
-      fs.mkdirSync(chapterPath) // 兼容旧任务遗留的空章节目录
       secondImageAvailable = true
       const retry = createService()
-      assert.isTrue(await retry.download_chapter(chapter))
+      assert.isTrue(await retry.download_chapter(chapter, saveImageCount))
+      assert.deepEqual(readChapters(), [{ ...chapter, imageCount: 2 }, legacyChapter])
       assert.deepEqual(imageRequests, [firstUrl, secondUrl, secondUrl, secondUrl, secondUrl])
       assert.deepEqual(fs.readdirSync(chapterPath).sort(), ['00000.jpg', '00001.jpg'])
       assert.equal(fs.readFileSync(path.join(chapterPath, '00000.jpg'), 'utf-8'), firstUrl)
       assert.equal(fs.readFileSync(path.join(chapterPath, '00001.jpg'), 'utf-8'), secondUrl)
       assert.isFalse(fs.existsSync(temporaryPath))
+      assert.isFalse(hasChapterRepair(chapterPath))
       assert.isFalse(await retry.check_update())
       await retry.compress_manga()
       assert.isTrue(fs.existsSync(chapterZip))
+      const archiveMeta = JSON.parse(
+        fs.readFileSync(path.join(mangaCompressFolder, '.smanga', 'meta.json'), 'utf-8')
+      )
+      assert.deepEqual(archiveMeta.chapters, [{ ...chapter, imageCount: 2 }, legacyChapter])
     } finally {
       omegascansBrowser.save_cookie = originalSaveCookie
     }
