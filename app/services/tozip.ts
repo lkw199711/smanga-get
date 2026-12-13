@@ -154,6 +154,8 @@ async function zipAndRemoveFolders(sourceDir: string, outputPath: string) {
 
     // 处理每个子文件夹
     for (const item of items) {
+      if (item.isDirectory() && item.name.endsWith('.downloading')) continue
+
       // 文件直接复制
       if (!item.isDirectory()) {
         const sourceFile = path.join(sourceDir, item.name);

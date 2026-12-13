@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 
+export const chapterDownloadSuffix = '.downloading'
+
 /**
  * 读取漫画在下载目录和压缩目录中已经存在的章节名。
  *
@@ -15,7 +17,7 @@ export function getLocalChapterNames(
 
   if (fs.existsSync(mangaFolder)) {
     for (const entry of fs.readdirSync(mangaFolder)) {
-      if (entry === '.smanga') continue
+      if (entry === '.smanga' || entry.endsWith(chapterDownloadSuffix)) continue
 
       const fullPath = path.join(mangaFolder, entry)
       if (!fs.statSync(fullPath).isDirectory()) continue

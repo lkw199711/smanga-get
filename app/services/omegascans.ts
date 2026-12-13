@@ -16,6 +16,7 @@ import { tryIndexMangaMetaFile, recordChapterDownload } from '#api/manga'
 import { omegascansBrowser } from '#api/browser'
 import path from 'node:path'
 import {
+  chapterDownloadSuffix,
   countLocalChapters,
   getLocalChapterNames,
   localChapterExists,
@@ -202,11 +203,6 @@ export default class OmegaScans {
     if (this.chapter_exists(chapter)) {
       return false
     }
-    if (!fs.existsSync(chapterFolder)) {
-      // 创建章节文件夹
-      await fs.promises.mkdir(chapterFolder, { recursive: true })
-    }
-
     const chapterUrl = `https://omegascans.org/series/${this.meta.slug}/${chapter.slug}`
     /*
         const [chapterHtml, error] = await axios.get(chapterUrl).then((res) => {
@@ -223,7 +219,7 @@ export default class OmegaScans {
       })
       .then(() => [null, null])
       .catch((openError: any) => [null, openError])
-    const chapterHtml = await this.page.content().catch(() => false)
+    const chapterHtml = await this.page.content().catch(() => '')
     await omegascansBrowser.save_cookie()
     await this.page.close() // 关闭页面
 
@@ -266,48 +262,64 @@ export default class OmegaScans {
       write_log(`[chapter download]重试第 ${this.retry} 次`)
       return await this.download_chapter(chapter) // 重试下载
     }
+    this.retry = 0
+    const downloadingFolder = `${chapterFolder}${chapterDownloadSuffix}`
+    const imageFolder = path.join(downloadingFolder, 'images')
+    const manifestPath = path.join(downloadingFolder, 'image-urls.json')
+    const manifest = JSON.stringify(imageUrls)
+    // 图片按序号命名，只有章节图片列表一致时才续用缓存。
+    if (!fs.existsSync(manifestPath) || fs.readFileSync(manifestPath, 'utf-8') !== manifest) {
+      fs.rmSync(imageFolder, { recursive: true, force: true })
+      fs.mkdirSync(downloadingFolder, { recursive: true })
+      fs.writeFileSync(manifestPath, manifest)
+    }
+    fs.mkdirSync(imageFolder, { recursive: true })
+
     for (let i = 0; i < imageUrls.length; i++) {
       const imageUrl = imageUrls[i]
       const imageName = `${i.toString().padStart(5, '0')}.jpg`
-      const imagePath = path.join(chapterFolder, imageName)
+      const imagePath = path.join(imageFolder, imageName)
 
       this.onProgress?.message(`正在下载章节: ${chapter.name} (${i + 1}/${imageUrls.length})`)
-      this.onProgress?.subProgress(i + 1, imageUrls.length)
 
-      if (!fs.existsSync(imagePath)) {
-        // 每张图片独立重试，最多 3 次；全部失败则跳过该图继续下一张
-        let imageSuccess = false
+      const cachedImage = fs.statSync(imagePath, { throwIfNoEntry: false })
+      if (!cachedImage?.isFile() || cachedImage.size === 0) {
+        // 只有下载成功并重命名的文件才能在下次任务中作为缓存使用。
+        const temporaryImagePath = path.join(downloadingFolder, `${imageName}.part`)
         for (let attempt = 1; attempt <= 3; attempt++) {
-          const error = await this.download_image(imageUrl, imagePath)
-            .then(() => null)
-            .catch((e: any) => e)
-
-          if (!error) {
-            imageSuccess = true
+          try {
+            await this.download_image(imageUrl, temporaryImagePath)
+            fs.renameSync(temporaryImagePath, imagePath)
             break
-          }
-          write_log(
-            `[chapter download]图片下载失败 第${attempt}次 ${this.name} ${chapter.name} ${imageName}`
-          )
-          this.imageReTry++
-        }
-
-        if (!imageSuccess) {
-          write_log(
-            `[chapter download]图片最终失败(3次重试后跳过) ${this.name} ${chapter.name} ${imageName} ${imageUrl}`
-          )
-
-          // 单张图片失败过多（全局累计 > 10）则重置浏览器，防止浏览器状态异常蔓延
-          if (this.imageReTry >= 10) {
-            this.imageReTry = 0
-            write_log(`[chapter download]图片累计失败次数过多，重置浏览器.`)
-            await omegascansBrowser.close().catch(() => {})
+          } catch (error) {
+            const message = `${this.name} ${chapter.name} 第 ${i + 1}/${imageUrls.length} 张图片下载失败`
+            const reason = error instanceof Error ? error.message : String(error)
+            write_log(`[chapter download]${message} (${attempt}/3): ${reason}`)
+            this.imageReTry++
+            if (this.imageReTry >= 10) {
+              this.imageReTry = 0
+              write_log('[chapter download]图片累计失败次数过多，重置浏览器')
+              await omegascansBrowser.close().catch(() => {})
+            }
+            if (attempt === 3) {
+              omegascansBrowser.clear_buffs()
+              throw new Error(`${message}，已保留临时目录，等待续传: ${reason}`, { cause: error })
+            }
           }
         }
       }
+      this.onProgress?.subProgress(i + 1, imageUrls.length)
     }
 
-    this.retry = 0 // 成功，重置章节重试次数
+    if (this.chapter_exists(chapter)) return false
+    // 旧任务可能创建过空目录，移除后再一次性发布完整章节。
+    if (fs.existsSync(chapterFolder)) fs.rmdirSync(chapterFolder)
+    fs.renameSync(imageFolder, chapterFolder)
+    try {
+      fs.rmSync(downloadingFolder, { recursive: true, force: true })
+    } catch (error) {
+      write_log(`[chapter download]${this.name} ${chapter.name} 临时目录清理失败: ${error}`)
+    }
     write_log(`[chapter download]漫画 ${this.name} ${chapter.name} 章节下载完成 `)
     return true
   }
@@ -480,45 +492,35 @@ export default class OmegaScans {
   }
 
   async download_image(url: string, filePath: string) {
-    // url = encodeURI(url); // 确保URL是正确的格式
     url = url.replace(/ /g, '%20') // 替换空格为%20
     await this.page_open()
+    const page = this.page
 
-    // 直接捕获 page.goto() 的 HTTP 响应，从其 buffer 获取图片数据。
-    // 不再依赖 omegascansBrowser.buffs，因为 goto 到图片 URL 时
-    // 资源类型为 'document'（主帧导航），不会被 handleImageResponse 捕获。
-    const gotoResponse = await this.page
-      .goto(url, {
+    try {
+      // 直接导航时图片是主帧响应，需从 goto 的返回值读取图片数据。
+      const response = await page.goto(url, {
         waitUntil: 'networkidle2',
         timeout: 60 * 1000,
       })
-      .catch(() => null)
+      if (!response) throw new Error(`page.goto failed for ${url}`)
+      if (!response.ok()) throw new Error(`Image fetch HTTP ${response.status()} for ${url}`)
 
-    if (!gotoResponse) {
-      console.log(`[download_image]下载图片失败 111`)
-      await this.page?.close()
-      throw new Error(`page.goto failed for ${url}`)
+      const contentType = response.headers()['content-type']?.split(';')[0].trim().toLowerCase()
+      if (
+        contentType &&
+        !contentType.startsWith('image/') &&
+        contentType !== 'application/octet-stream'
+      ) {
+        throw new Error(`Unexpected image content type ${contentType} for ${url}`)
+      }
+
+      if (!this.e2eFastMode) await delay(1000)
+      const buffer = await response.buffer()
+      if (!buffer.length) throw new Error(`Image buffer is empty for ${url}`)
+      fs.writeFileSync(filePath, buffer)
+    } finally {
+      await page.close().catch(() => {})
     }
-
-    if (!gotoResponse.ok()) {
-      console.log(`[download_image]下载图片失败 HTTP ${gotoResponse.status()}`)
-      await this.page?.close()
-      throw new Error(`Image fetch HTTP ${gotoResponse.status()} for ${url}`)
-    }
-
-    if (!this.e2eFastMode) {
-      await delay(1000) // 等待1秒以确保图片加载完成
-    }
-
-    const buffer = await gotoResponse.buffer().catch(() => null)
-    if (!buffer) {
-      console.log(`[download_image]下载图片失败 222`)
-      await this.page?.close()
-      throw new Error(`Image buffer is empty for ${url}`)
-    }
-    fs.writeFileSync(filePath, buffer)
-
-    return await this.page.close() // 关闭页面;
   }
 
   async compress_manga() {
@@ -528,7 +530,7 @@ export default class OmegaScans {
     const failedChapters = get_failed_chapters() || []
     for (const chapter of chapters) {
       const fullPath = path.join(this.mangaPath, chapter)
-      if (chapter.startsWith('.')) continue
+      if (chapter.startsWith('.') || chapter.endsWith(chapterDownloadSuffix)) continue
       if (failedChapters.includes(chapter)) continue
       if (!fs.statSync(fullPath).isDirectory()) {
         // 不是文件夹 直接复制

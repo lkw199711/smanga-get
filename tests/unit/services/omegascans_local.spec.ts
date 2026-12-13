@@ -107,4 +107,74 @@ test.group('OmegaScans local chapters', (group) => {
 
     assert.isFalse(browserInitialized)
   })
+
+  test('resumes a failed chapter from cached images and only publishes complete chapters', async ({
+    assert,
+  }) => {
+    set_config({
+      omegascans: { ...originalConfig, downloadPath, compressPath, e2eFastMode: true },
+    })
+    const chapter = { name: 'Chapter 1', slug: 'chapter-1' }
+    const chapterPath = path.join(mangaFolder, chapter.name)
+    const temporaryPath = `${chapterPath}.downloading`
+    const chapterZip = path.join(mangaCompressFolder, `${chapter.name}.zip`)
+    const firstUrl = 'https://images.example.test/uploads/first.jpg'
+    const secondUrl = 'https://images.example.test/uploads/second.jpg'
+    const imageRequests: string[] = []
+    let secondImageAvailable = false
+
+    const createService = () => {
+      const service = new OmegaScans({ website: 'omegascans', name: mangaName, chapterCount: 1 })
+      service.meta = { slug: 'test-manga' }
+      service.page_open = async () => {
+        service.page = {
+          async goto(url: string) {
+            if (!url.includes('/uploads/')) return null
+            imageRequests.push(url)
+            const failed = url === secondUrl && !secondImageAvailable
+            return {
+              ok: () => true,
+              headers: () => ({ 'content-type': 'image/jpeg' }),
+              buffer: async () => (failed ? Buffer.alloc(0) : Buffer.from(url)),
+            }
+          },
+          async content() {
+            return `<img src="${firstUrl}"><img src="${secondUrl}">`
+          },
+          async close() {},
+        }
+      }
+      return service
+    }
+
+    const originalSaveCookie = omegascansBrowser.save_cookie
+    omegascansBrowser.save_cookie = async () => {}
+    try {
+      const service = createService()
+      await assert.rejects(async () => {
+        await service.download_chapter(chapter)
+      }, /第 2\/2 张图片下载失败/)
+      assert.deepEqual(imageRequests, [firstUrl, secondUrl, secondUrl, secondUrl])
+      assert.isTrue(fs.existsSync(temporaryPath))
+      assert.isFalse(fs.existsSync(chapterPath))
+      assert.isTrue(await service.check_update())
+      await service.compress_manga()
+      assert.deepEqual(fs.readdirSync(mangaCompressFolder), ['.smanga'])
+
+      fs.mkdirSync(chapterPath) // 兼容旧任务遗留的空章节目录
+      secondImageAvailable = true
+      const retry = createService()
+      assert.isTrue(await retry.download_chapter(chapter))
+      assert.deepEqual(imageRequests, [firstUrl, secondUrl, secondUrl, secondUrl, secondUrl])
+      assert.deepEqual(fs.readdirSync(chapterPath).sort(), ['00000.jpg', '00001.jpg'])
+      assert.equal(fs.readFileSync(path.join(chapterPath, '00000.jpg'), 'utf-8'), firstUrl)
+      assert.equal(fs.readFileSync(path.join(chapterPath, '00001.jpg'), 'utf-8'), secondUrl)
+      assert.isFalse(fs.existsSync(temporaryPath))
+      assert.isFalse(await retry.check_update())
+      await retry.compress_manga()
+      assert.isTrue(fs.existsSync(chapterZip))
+    } finally {
+      omegascansBrowser.save_cookie = originalSaveCookie
+    }
+  })
 })
