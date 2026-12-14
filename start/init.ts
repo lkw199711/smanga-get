@@ -328,7 +328,7 @@ async function shouldSkipSubscription(item: subsribeType): Promise<boolean> {
     ? config?.[resolveToomicsSite(item.url, item.langTag, item.website)]
     : siteConfig
   if (downloadConfig?.downloadPath && item.name &&
-      pendingChapterRepairs(path.join(downloadConfig.downloadPath, make_can_be_floder(item.name))).size > 0) {
+      pendingChapterRepairs(path.join(downloadConfig.downloadPath, make_can_be_floder(item.name)), 'ready').size > 0) {
     return false
   }
   const skipDays = Number(siteConfig?.skipDays || 0)

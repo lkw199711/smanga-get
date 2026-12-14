@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { chapterDownloadSuffix } from '#utils/index'
+import { findChapterRepairName, pendingChapterRepairs } from '#utils/chapter-repair'
 
 /**
  * 读取漫画在下载目录和压缩目录中已经存在的章节名。
@@ -42,6 +43,14 @@ export function getLocalChapterNames(
 
 export function countLocalChapters(mangaFolder: string, mangaCompressFolder: string): number {
   return getLocalChapterNames(mangaFolder, mangaCompressFolder).size
+}
+
+export function countHandledOmegaChapters(mangaFolder: string, mangaCompressFolder: string): number {
+  const chapters = getLocalChapterNames(mangaFolder, mangaCompressFolder)
+  for (const blocked of pendingChapterRepairs(mangaFolder, 'blocked')) {
+    if (findChapterRepairName(chapters, blocked) === undefined) chapters.add(blocked)
+  }
+  return chapters.size
 }
 
 export function localChapterExists(

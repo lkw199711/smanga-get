@@ -9,9 +9,14 @@ import {
 } from '#utils/index'
 import { betweenChapterDelay } from '#utils/human'
 import {
+  ChapterSourceError,
+  ChapterUnavailableError,
+  blockChapterRepair,
   findChapterRepairName,
   hasChapterRepair,
+  isUnavailableChapterStatus,
   pendingChapterRepairs,
+  stopAfterChapterFailure,
 } from '#utils/chapter-repair'
 import {
   preserveChapterImageCounts,
@@ -20,6 +25,7 @@ import {
 } from '#utils/chapter-meta'
 import { zip_directory } from '#utils/zip'
 import { publishChapterWithArchives } from './chapter-archive-repair.js'
+import { minimumPageSize } from './chapter-page-audit.js'
 import { get_config, make_can_be_floder } from '#utils/index'
 import { dataRoot } from '#utils/index'
 import fs from 'node:fs'
@@ -28,7 +34,7 @@ import { tryIndexMangaMetaFile, recordChapterDownload } from '#api/manga'
 import { omegascansBrowser } from '#api/browser'
 import path from 'node:path'
 import {
-  countLocalChapters,
+  countHandledOmegaChapters,
   getLocalChapterNames,
   localChapterExists,
 } from '#services/omegascans_local'
@@ -94,17 +100,45 @@ export default class OmegaScans {
 
     await this.get_meta()
 
-    const isRepair = (chapter: any) => findChapterRepairName(repairs, chapter.name) !== undefined
+    const matchedRepairs = new Set<any>()
+    const repairChapters: { chapter: any; repairName: string }[] = []
+    const readyRepairs = hasRepairs ? pendingChapterRepairs(this.mangaFolder, 'ready') : repairs
+    for (const repairName of repairs) {
+      // 旧归档可能保留小数点。先匹配原始话名，避免把 19.5 话误配给 195 话。
+      const storedName = new Set([repairName])
+      const exact = this.meta.chapters.filter((chapter: any) =>
+        findChapterRepairName(storedName, chapter.sourceName ?? chapter.name)
+      )
+      const cleanedName = new Set([make_can_be_floder(repairName)])
+      const candidates = exact.length
+        ? exact
+        : this.meta.chapters.filter((chapter: any) =>
+            findChapterRepairName(cleanedName, chapter.name)
+          )
+      for (const chapter of candidates) matchedRepairs.add(chapter)
+      if (!readyRepairs.has(repairName)) continue
+      const repairPath = path.join(this.mangaFolder, repairName)
+      if (candidates.length !== 1) {
+        const reason = candidates.length ? '线上话名有歧义' : '线上章节列表未找到'
+        blockChapterRepair(repairPath, reason)
+        continue
+      }
+      const [chapter] = candidates
+      if (chapter.price <= 0) repairChapters.push({ chapter, repairName })
+      else blockChapterRepair(repairPath, '当前不可免费下载', this.getChapterUrl(chapter))
+    }
     const chaptersToDownload = this.limitChaptersToDownload(this.meta.chapters)
     const validChapters = chaptersToDownload.filter((c: any) => c.price <= 0)
     // 进入下载循环前过滤本地已存在的章节，避免对已下载章节执行任何后置步骤
     const localChapterNames = getLocalChapterNames(this.mangaFolder, this.mangaCompressPath)
     const newChapters = validChapters.filter(
-      (chapter: any) => !isRepair(chapter) && !localChapterNames.has(chapter.name)
+      (chapter: any) => !matchedRepairs.has(chapter) && !localChapterNames.has(chapter.name)
     )
-    const repairChapters = this.meta.chapters.filter((c: any) => c.price <= 0 && isRepair(c))
-    const pendingChapters = [...newChapters, ...repairChapters]
-    if (hasRepairs && repairChapters.length === 0) {
+    const pendingChapters = [
+      ...newChapters.map((chapter: any) => ({ chapter, repairName: undefined })),
+      ...repairChapters,
+    ]
+    if (readyRepairs.size > 0 && repairChapters.length === 0) {
       write_log(`[omegascans] ${this.name} 未找到可下载的待修复章节，保留修复标记`)
     }
     const paidCount = chaptersToDownload.length - validChapters.length
@@ -116,7 +150,7 @@ export default class OmegaScans {
 
     await this.save_meta()
     // 只为本次真正需要下载的章节补封面，避免遍历历史章节并逐个发起网络请求。
-    await this.download_chapter_covers(pendingChapters)
+    await this.download_chapter_covers(pendingChapters.map(({ chapter }) => chapter))
 
     // 先建立 manga_result，获取 mangaResultId 供逐章入库使用
     const metaFile = path.join(this.metaFolder, 'meta.json')
@@ -128,12 +162,20 @@ export default class OmegaScans {
     const mangaResultId = indexResult?.indexId ?? 0
 
     let downloadedCount = 0
-    for (const chapter of pendingChapters) {
+    for (const { chapter, repairName } of pendingChapters) {
       end_app() // 结束应用
       this.onProgress?.message(`正在下载章节: ${chapter.name}`)
-      const downloaded = await this.download_chapter(chapter, (count) => {
-        writeChapterImageCount(metaFile, chapter, 'id', count)
-      })
+      let downloaded: boolean
+      try {
+        downloaded = await this.download_chapter(
+          chapter,
+          (count) => writeChapterImageCount(metaFile, chapter, 'id', count),
+          repairName
+        )
+      } catch (error) {
+        const chapterName = repairName ?? make_can_be_floder(chapter.name)
+        stopAfterChapterFailure(path.join(this.mangaFolder, chapterName), this.getChapterUrl(chapter), error)
+      }
       // 已下载章节被跳过时，不入库、不清缓存、不执行章节间延时，直接进入下一话
       if (!downloaded) {
         this.onProgress?.report(`${chapter.name} 已存在，跳过`)
@@ -191,10 +233,9 @@ export default class OmegaScans {
   /**
    * @description 检查章节是否已存在于本地（章节目录非空或存在压缩包）
    */
-  private chapter_exists(chapter: any): boolean {
-    const chapterName = make_can_be_floder(chapter.name)
-    if (hasChapterRepair(path.join(this.mangaFolder, chapterName))) return false
-    return localChapterExists(this.mangaFolder, this.mangaCompressPath, chapterName)
+  private chapter_exists(chapterPath: string): boolean {
+    if (hasChapterRepair(chapterPath)) return false
+    return localChapterExists(this.mangaFolder, this.mangaCompressPath, path.basename(chapterPath))
   }
 
   /**
@@ -202,15 +243,19 @@ export default class OmegaScans {
    * @returns 是否有更新
    */
   async check_update() {
-    if (pendingChapterRepairs(this.mangaFolder).size > 0) return true
-    const localChapterCount = countLocalChapters(this.mangaFolder, this.mangaCompressPath)
+    if (pendingChapterRepairs(this.mangaFolder, 'ready').size > 0) return true
+    const localChapterCount = countHandledOmegaChapters(this.mangaFolder, this.mangaCompressPath)
 
     // 检查是否有更新（本地已下载 >= 可下载章节数 → 无更新）
     if (localChapterCount < this.chapterCount) {
       return true
     }
-    console.log(this.name, '已下载章节数', localChapterCount, '可下载章节数', this.chapterCount)
+    console.log(this.name, '已下载或已跳过章节数', localChapterCount, '可下载章节数', this.chapterCount)
     return false
+  }
+
+  private getChapterUrl(chapter: { slug: string }): string {
+    return `https://omegascans.org/series/${this.meta.slug}/${chapter.slug}`
   }
 
   /**
@@ -219,16 +264,17 @@ export default class OmegaScans {
    */
   async download_chapter(
     chapter: any,
-    saveImageCount?: (imageCount: number) => void
+    saveImageCount?: (imageCount: number) => void,
+    repairName?: string
   ): Promise<boolean> {
-    const chapterName = make_can_be_floder(chapter.name)
+    const chapterName = repairName ?? make_can_be_floder(chapter.name)
     const chapterFolder = path.join(this.mangaFolder, chapterName)
 
     // 已下载 跳过（双保险，外层循环已提前过滤）
-    if (this.chapter_exists(chapter)) {
+    if (this.chapter_exists(chapterFolder)) {
       return false
     }
-    const chapterUrl = `https://omegascans.org/series/${this.meta.slug}/${chapter.slug}`
+    const chapterUrl = this.getChapterUrl(chapter)
     /*
         const [chapterHtml, error] = await axios.get(chapterUrl).then((res) => {
             return [res, null]
@@ -237,26 +283,33 @@ export default class OmegaScans {
         });
 */
     await this.page_open()
-    const [, pageError] = await this.page
+    const [response, pageError] = await this.page
       .goto(chapterUrl, {
         waitUntil: 'domcontentloaded',
         timeout: 60 * 1000,
       })
-      .then(() => [null, null])
+      .then((response: { status(): number } | null) => [response, null])
       .catch((openError: any) => [null, openError])
     const chapterHtml = await this.page.content().catch(() => '')
     await omegascansBrowser.save_cookie()
     await this.page.close() // 关闭页面
 
-    if (pageError) {
+    const status = response?.status?.()
+    if (isUnavailableChapterStatus(status)) {
+      this.retry = 0
+      throw new ChapterUnavailableError(chapterUrl, status)
+    }
+
+    if (pageError || (status !== undefined && status >= 400)) {
       write_log(`[chapter download]章节页打开失败 ${chapter.name} from ${chapterUrl}`)
       this.retry++
       if (this.retry > 3) {
         this.retry = 0 // 重置重试次数
-        throw pageError // 重新抛出错误以便上层处理
+        const reason = pageError instanceof Error ? pageError.message : `HTTP ${status}`
+        throw new ChapterSourceError(`章节页重试后仍打不开 ${chapterUrl}，${reason}`)
       }
       write_log(`[chapter download]重试第 ${this.retry} 次`)
-      return await this.download_chapter(chapter, saveImageCount) // 重试下载
+      return await this.download_chapter(chapter, saveImageCount, repairName) // 重试下载
     }
 
     // page.goto 成功，不重置 retry（下面还有 HTML 匹配可能失败）
@@ -282,10 +335,10 @@ export default class OmegaScans {
       this.retry++
       if (this.retry > 3) {
         this.retry = 0 // 重置重试次数
-        throw new Error(`chapter download failed after ${this.retry} retries`)
+        throw new ChapterUnavailableError(chapterUrl)
       }
       write_log(`[chapter download]重试第 ${this.retry} 次`)
-      return await this.download_chapter(chapter, saveImageCount) // 重试下载
+      return await this.download_chapter(chapter, saveImageCount, repairName) // 重试下载
     }
     this.retry = 0
     const downloadingFolder = `${chapterFolder}${chapterDownloadSuffix}`
@@ -306,12 +359,16 @@ export default class OmegaScans {
       this.onProgress?.message(`正在下载章节: ${chapter.name} (${i + 1}/${imageUrls.length})`)
 
       const cachedImage = fs.statSync(imagePath, { throwIfNoEntry: false })
-      if (!cachedImage?.isFile() || cachedImage.size === 0) {
+      if (!cachedImage?.isFile() || cachedImage.size < minimumPageSize) {
         // 只有下载成功并重命名的文件才能在下次任务中作为缓存使用。
         const temporaryImagePath = path.join(downloadingFolder, `${imageName}.part`)
         for (let attempt = 1; attempt <= 3; attempt++) {
           try {
             await this.download_image(imageUrl, temporaryImagePath)
+            const size = fs.statSync(temporaryImagePath).size
+            if (size < minimumPageSize) {
+              throw new ChapterSourceError(`${imageName} 原图仅 ${size} 字节，低于 ${minimumPageSize} 字节`)
+            }
             fs.mkdirSync(imageFolder, { recursive: true })
             fs.renameSync(temporaryImagePath, imagePath)
             break
@@ -319,6 +376,11 @@ export default class OmegaScans {
             const message = `${this.name} ${chapter.name} 第 ${i + 1}/${imageUrls.length} 张图片下载失败`
             const reason = error instanceof Error ? error.message : String(error)
             write_log(`[chapter download]${message} (${attempt}/3): ${reason}`)
+            if (error instanceof ChapterSourceError) {
+              if (attempt < 3) continue
+              omegascansBrowser.clear_buffs()
+              throw new ChapterSourceError(`${message}，已保留临时目录: ${reason}`, { cause: error })
+            }
             this.imageReTry++
             if (this.imageReTry >= 10) {
               this.imageReTry = 0
@@ -335,7 +397,7 @@ export default class OmegaScans {
       this.onProgress?.subProgress(i + 1, imageUrls.length)
     }
 
-    if (this.chapter_exists(chapter)) return false
+    if (this.chapter_exists(chapterFolder)) return false
     await publishChapterWithArchives(
       imageFolder,
       chapterFolder,
@@ -432,6 +494,7 @@ export default class OmegaScans {
         id: chapter.id,
         title: chapter.chapter_title,
         name: make_can_be_floder(chapter.chapter_name),
+        sourceName: chapter.chapter_name,
         cover: chapter.chapter_thumbnail,
         slug: chapter.chapter_slug,
         price: chapter.price,
@@ -532,26 +595,32 @@ export default class OmegaScans {
     const page = this.page
 
     try {
-      // 直接导航时图片是主帧响应，需从 goto 的返回值读取图片数据。
-      const response = await page.goto(url, {
-        waitUntil: 'networkidle2',
-        timeout: 60 * 1000,
-      })
-      if (!response) throw new Error(`page.goto failed for ${url}`)
-      if (!response.ok()) throw new Error(`Image fetch HTTP ${response.status()} for ${url}`)
+      let buffer: Buffer
+      try {
+        // 直接导航时图片是主帧响应，需从 goto 的返回值读取图片数据。
+        const response = await page.goto(url, {
+          waitUntil: 'networkidle2',
+          timeout: 60 * 1000,
+        })
+        if (!response) throw new Error('未收到图片响应')
+        if (!response.ok()) throw new Error(`HTTP ${response.status()}`)
 
-      const contentType = response.headers()['content-type']?.split(';')[0].trim().toLowerCase()
-      if (
-        contentType &&
-        !contentType.startsWith('image/') &&
-        contentType !== 'application/octet-stream'
-      ) {
-        throw new Error(`Unexpected image content type ${contentType} for ${url}`)
+        const contentType = response.headers()['content-type']?.split(';')[0].trim().toLowerCase()
+        if (
+          contentType &&
+          !contentType.startsWith('image/') &&
+          contentType !== 'application/octet-stream'
+        ) {
+          throw new Error(`响应不是图片 (Content-Type: ${contentType})`)
+        }
+
+        if (!this.e2eFastMode) await delay(1000)
+        buffer = await response.buffer()
+        if (!buffer.length) throw new Error('图片响应为空')
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error)
+        throw new ChapterSourceError(`原图加载失败 ${url}，${reason}`, { cause: error })
       }
-
-      if (!this.e2eFastMode) await delay(1000)
-      const buffer = await response.buffer()
-      if (!buffer.length) throw new Error(`Image buffer is empty for ${url}`)
       fs.writeFileSync(filePath, buffer)
     } finally {
       await page.close().catch(() => {})

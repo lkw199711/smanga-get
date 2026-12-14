@@ -22,6 +22,8 @@ import {
   findGentlemanPageGaps,
   formatPageRanges,
   getPageFileNumber,
+  hasNonEmptyChapterPage,
+  hasSmallChapterPage,
   inspectPageFiles,
   readChapterPageFiles,
   type PageFile,
@@ -259,14 +261,30 @@ function getGentlemanArchiveRepair(artifact: Artifact, related: Book[]) {
   }
 }
 
-function comparePages(site: ImageAuditSite, files: PageFile[], expected?: Expectation) {
+function comparePages(
+  site: ImageAuditSite,
+  files: PageFile[],
+  expected?: Expectation,
+  archive = false
+) {
   const { nonEmpty, empty, small, duplicates } = inspectPageFiles(files)
   const actual = nonEmpty.size
   const warnings: string[] = []
   if (!files.length && expected === undefined) warnings.push('未发现图片文件')
   if (empty.length) warnings.push(`0 字节图片 ${empty.join('、')}`)
-  if (small.length) warnings.push(`不足 250 字节的图片 ${small.join('、')}`)
+  const smallPages = small.filter((name) => !isGentlemanNamedCover(name))
+  if (smallPages.length) warnings.push(`不足 250 字节的图片 ${smallPages.join('、')}`)
   if (duplicates.length) warnings.push(`重复图片文件名 ${duplicates.join('、')}`)
+
+  if (archive && !hasNonEmptyChapterPage(files)) {
+    return {
+      expected: expected instanceof Set ? expected.size : expected,
+      actual: 0,
+      missing: ['ZIP 内没有章节图片'],
+      exact: false,
+      warnings,
+    }
+  }
 
   if (expected instanceof Set) {
     const absent = [...expected].filter((name) => !nonEmpty.has(name.toLowerCase()))
@@ -352,7 +370,11 @@ export async function auditChapterImages(
   libraries: AuditRoot[][],
   options: { deleteMissingArchives: boolean; reporter?: Reporter; log?: (message: string) => void }
 ) {
-  const log = (message: string) => (options.log ?? appendImageAuditLog)(`[${site}] ${message}`)
+  const writeLog = options.log ?? appendImageAuditLog
+  const log = (category: 'start' | 'end' | 'mark' | 'warn', message: string) => {
+    const line = message.replace(/\r\n|\r|\n/g, ' ')
+    writeLog(`[${site}][${category}] ${line}${category === 'end' ? '\n' : ''}`)
+  }
   const summary = {
     checked: 0,
     incomplete: 0,
@@ -364,13 +386,14 @@ export async function auditChapterImages(
     errors: 0,
   }
   log(
+    'start',
     `开始离线缺图检测，${options.deleteMissingArchives ? '标记缺图章节并处理缺图 ZIP' : '只报告结果'}`
   )
 
   const groups: { books: Book[]; downloadRoot?: AuditRoot }[] = []
   function logReadError(message: string) {
     summary.errors++
-    log(message)
+    log('warn', message)
   }
 
   if (!libraries.length) logReadError('没有配置可检查的下载目录或归档目录')
@@ -391,6 +414,8 @@ export async function auditChapterImages(
   ): Promise<'counted' | 'local' | undefined> {
     if (inspected.has(normalizeName(artifact.file))) return
     inspected.add(normalizeName(artifact.file))
+    const details: string[] = []
+    let category: 'mark' | 'warn' = 'warn'
     try {
       const realFile = await fs.realpath(artifact.file)
       const before = await fs.lstat(artifact.file)
@@ -400,34 +425,42 @@ export async function auditChapterImages(
       ) {
         throw new Error('扫描对象已变化或位于配置目录之外')
       }
-      const files = await readChapterPageFiles(artifact.file, artifact.archive)
-      const result = comparePages(site, files, expected)
+      const files = artifact.archive && before.size === 0
+        ? []
+        : await readChapterPageFiles(artifact.file, artifact.archive)
+      const result = comparePages(site, files, expected, artifact.archive)
+      const hasMissingPages = result.missing.length > 0
+      const checkImageSize = hasSmallChapterPage(files)
       summary.checked++
       if (expected === undefined) summary.withoutCount++
       if (result.warnings.length > 0) {
         summary.warnings++
-        log(`图片异常 ${artifact.file} | ${result.warnings.join('，')}`)
+        // 空 ZIP 的缺图详情已说明没有图片，避免再重复一遍。
+        if (!artifact.archive || files.length || !hasMissingPages) {
+          details.push(result.warnings.join('，'))
+        }
       }
-      if (result.missing.length === 0) {
+      if (!hasMissingPages && !checkImageSize) {
         if (!artifact.archive && hasChapterRepair(artifact.file)) return
         if (expected !== undefined) return result.exact ? 'counted' : undefined
         if (files.length && result.warnings.length === 0) return 'local'
         return
       }
 
-      summary.incomplete++
-      log(
-        `缺图 ${artifact.file} | ${result.expected === undefined ? '总页数未知' : `预期 ${result.expected} 张`}，本地 ${result.actual} 张 | ${result.missing.join('、')}`
-      )
+      if (hasMissingPages) {
+        summary.incomplete++
+        details.push(
+          `缺图，${result.expected === undefined ? '总页数未知' : `预期 ${result.expected} 张`}，本地 ${result.actual} 张，${result.missing.join('、')}`
+        )
+      }
       if (!options.deleteMissingArchives) return
       if (!artifact.archive) {
-        if (
-          artifact.book.root.role === 'download' &&
-          !(expected instanceof Set) &&
-          markChapterForRepair(artifact.file, result.expected)
-        ) {
-          summary.marked++
-          log(`已标记待修复章节 ${artifact.file}`)
+        if (artifact.book.root.role === 'download' && !(expected instanceof Set)) {
+          const minimum = result.expected ?? (checkImageSize ? result.actual : undefined)
+          const created = markChapterForRepair(artifact.file, minimum, undefined, { checkImageSize })
+          if (created) summary.marked++
+          category = 'mark'
+          details.push(created ? '已标记待修复' : '已有待修复标记')
         }
         return
       }
@@ -475,16 +508,17 @@ export async function auditChapterImages(
           if (typeof source === 'string') await zip_directory(source, temporary)
           else await zipFiles(source, temporary)
           const rebuiltFiles = await readChapterPageFiles(temporary, true)
-          const rebuilt = comparePages(site, rebuiltFiles, expected)
+          const rebuilt = comparePages(site, rebuiltFiles, expected, true)
           if (
             rebuilt.missing.length ||
+            (checkImageSize && hasSmallChapterPage(rebuiltFiles)) ||
             (expected !== undefined
               ? !rebuilt.exact
               : !rebuiltFiles.length || rebuilt.warnings.length > 0)
           ) {
             throw new Error('重新压缩的图片未通过完整性检查')
           }
-          if (source instanceof Map || expected === undefined) {
+          if ((source instanceof Map || expected === undefined) && hasNonEmptyChapterPage(files)) {
             const rebuiltNames = inspectPageFiles(rebuiltFiles).nonEmpty
             if ([...inspectPageFiles(files).nonEmpty].some((name) => !rebuiltNames.has(name))) {
               throw new Error('整理映射未覆盖 ZIP 中原有的图片')
@@ -493,13 +527,13 @@ export async function auditChapterImages(
           await ensureUnchanged()
           await fs.rename(temporary, artifact.file)
           summary.rebuilt++
-          log(`已用完整原图重新压缩 ZIP ${artifact.file}`)
+          details.push('已用完整原图重新压缩 ZIP')
           return
         } catch (error) {
-          log(`重新压缩失败，保留旧 ZIP 并尝试标记 ${artifact.file} (${error})`)
+          details.push(`重新压缩失败，保留旧 ZIP (${error})`)
         } finally {
           await fs.rm(temporary, { force: true }).catch((error) => {
-            log(`无法清理临时 ZIP ${temporary} (${error})`)
+            details.push(`无法清理临时 ZIP (${error})`)
           })
         }
       }
@@ -527,22 +561,33 @@ export async function auditChapterImages(
       const archive: RepairArchive = { location: artifact.book.root.role, name, projection: target.projection }
       const related = repair?.related ?? []
       const chapters = target.chapters.sort()
+      const observedMinimum = result.expected ?? result.actual + Number(hasMissingPages)
+      let created = false
       // 同一 ZIP 由多个下载章节组成时，最后一个章节负责发布，前面的章节先恢复原图。
       for (const [index, chapter] of chapters.entries()) {
         const chapterPath = path.join(mangaDirectory, chapter)
         const minimum = target.projection
           ? related.find((book) => book.root.role === 'download')?.counts.get(normalizeName(chapter))
             ?? artifact.book.counts.get(normalizeName(chapter))
-            ?? (chapters.length === 1 ? result.expected ?? result.actual + 1 : undefined)
-          : result.expected ?? result.actual + 1
-        if (markChapterForRepair(chapterPath, minimum, index === chapters.length - 1 ? archive : undefined)) {
+            ?? (chapters.length === 1 ? observedMinimum : undefined)
+          : observedMinimum
+        if (markChapterForRepair(
+          chapterPath,
+          minimum,
+          index === chapters.length - 1 ? archive : undefined,
+          { checkImageSize }
+        )) {
           summary.marked++
+          created = true
         }
+        category = 'mark'
       }
-      log(`已保留缺图 ZIP 并标记待修复 ${artifact.file}`)
+      details.push(created ? '已保留 ZIP 并标记待修复' : '已保留 ZIP，已有待修复标记')
     } catch (error) {
       summary.errors++
-      log(`无法检查或处理 ${artifact.file} (${error})`)
+      details.push(`无法检查或处理 (${error})`)
+    } finally {
+      if (details.length) log(category, `${artifact.file} | ${details.join(' | ')}`)
     }
   }
 
@@ -596,7 +641,7 @@ export async function auditChapterImages(
         }
       } catch (error) {
         summary.errors++
-        log(`无法检查 ${book.directory} (${error})`)
+        log('warn', `无法检查 ${book.directory} (${error})`)
       }
       options.reporter?.report(`${path.basename(book.directory)} 检查完成`)
     }
@@ -632,8 +677,8 @@ export async function auditChapterImages(
       })
     }
   }
-  const result = `已检查 ${summary.checked}，缺图 ${summary.incomplete}，待修复标记 ${summary.marked}，重建 ZIP ${summary.rebuilt}，删除 ZIP ${summary.deleted}，有图片异常 ${summary.warnings}，总页数未核对 ${summary.withoutCount}，错误 ${summary.errors}`
-  log(result)
+  const result = `已检查 ${summary.checked}，缺图 ${summary.incomplete}，新增待修复标记 ${summary.marked}，重建 ZIP ${summary.rebuilt}，删除 ZIP ${summary.deleted}，有图片异常 ${summary.warnings}，总页数未核对 ${summary.withoutCount}，错误 ${summary.errors}`
+  log('end', result)
   options.reporter?.message(result)
   return summary
 }

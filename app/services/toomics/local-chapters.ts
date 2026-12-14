@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { chapterDownloadSuffix } from '#utils/index'
-import { chapterRepairFolder, pendingChapterRepairs } from '#utils/chapter-repair'
+import { chapterRepairFolder, findChapterRepairName, hasChapterRepair, pendingChapterRepairs } from '#utils/chapter-repair'
 
 export function resolveToomicsSite(url?: string, language?: string, website?: string): string {
   const tag =
@@ -24,7 +24,7 @@ export function toomicsChapterExists(
 }
 
 export function hasPendingToomicsChapters(mangaFolder: string, compressFolder: string): boolean {
-  if (pendingChapterRepairs(mangaFolder).size > 0) return true
+  if (pendingChapterRepairs(mangaFolder, 'ready').size > 0) return true
   if (!fs.existsSync(mangaFolder)) return false
   return fs.readdirSync(mangaFolder, { withFileTypes: true }).some((entry) => {
     if (
@@ -34,6 +34,7 @@ export function hasPendingToomicsChapters(mangaFolder: string, compressFolder: s
     )
       return false
     const chapterName = entry.name.slice(0, -chapterDownloadSuffix.length)
+    if (hasChapterRepair(path.join(mangaFolder, chapterName))) return false
     return !toomicsChapterExists(mangaFolder, compressFolder, chapterName)
   })
 }
@@ -59,6 +60,9 @@ export function hasToomicsChapterUpdate(
         completed.add(entry.name.slice(0, -4))
       }
     }
+  }
+  for (const blocked of pendingChapterRepairs(mangaFolder, 'blocked')) {
+    if (findChapterRepairName(completed, blocked) === undefined) completed.add(blocked)
   }
   return completed.size + 0.9 < chapterCount
 }

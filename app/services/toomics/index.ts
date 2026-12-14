@@ -30,9 +30,15 @@ import {
   write_log,
   get_failed_chapters,
   chapterDownloadSuffix,
+  TaskSkipError,
 } from '#utils/index'
 import { writeChapterImageCount } from '#utils/chapter-meta'
-import { findChapterRepairName, pendingChapterRepairs } from '#utils/chapter-repair'
+import {
+  blockChapterRepair,
+  findChapterRepairName,
+  pendingChapterRepairs,
+  stopAfterChapterFailure,
+} from '#utils/chapter-repair'
 import {
   betweenChapterDelay,
   betweenMangaDelay,
@@ -209,7 +215,12 @@ export default class Toomics {
       onProgress: this.onProgress,
     })
     const { meta, chapters, mangaName } = await metaFetcher.fetchMeta()
-    if (chapters.length === 0) throw new Error(`${mangaName} 未找到章节，等待重试`)
+    if (chapters.length === 0) {
+      for (const repair of pendingChapterRepairs(this.mangaPath, 'ready')) {
+        blockChapterRepair(path.join(this.mangaPath, repair), '线上章节列表为空')
+      }
+      throw new TaskSkipError(`${mangaName} 线上章节列表为空，结束本次任务`)
+    }
     this.meta = meta
     this.chapters = chapters
 
@@ -228,12 +239,19 @@ export default class Toomics {
 
     // Step 4: 构建章节下载列表（标记已下载的章节）
     const repairs = pendingChapterRepairs(this.mangaPath)
+    const readyRepairs = repairs.size > 0 ? pendingChapterRepairs(this.mangaPath, 'ready') : repairs
     const hasRepairs = initialRepairs.size > 0 || repairs.size > 0
     const chapterList = this.buildChapterList(repairs)
 
     // Step 5: 筛选需要下载和假装下载的章节
     const pendingChapters = chapterList.filter((c) => !c.alreadyHas)
-    const repairChapters = pendingChapters.filter((c) => c.needsRepair)
+    const repairChapters = pendingChapters.filter(
+      (c) => c.needsRepair && findChapterRepairName(readyRepairs, c.chapterName) !== undefined
+    )
+    const matched = new Set(repairChapters.map((c) => findChapterRepairName(readyRepairs, c.chapterName)))
+    for (const repair of readyRepairs) {
+      if (!matched.has(repair)) blockChapterRepair(path.join(this.mangaPath, repair), '线上章节列表未找到')
+    }
     const newChapters = this.limitChaptersToDownload(pendingChapters.filter((c) => !c.needsRepair))
     const chaptersToDownload = [...newChapters, ...repairChapters]
     const chaptersToNotDownload = hasRepairs ? [] : chapterList.filter((c) => c.doNotDownload)
@@ -254,6 +272,7 @@ export default class Toomics {
     // 计算「假装下载」数量
     let pretendCount = this.pretendNum - chaptersToDownload.length
     const pretendDownload = pretendCount > 0 ? chaptersToNotDownload.slice(-pretendCount) : []
+    let downloadedCount = 0
 
     if (chaptersToDownload.length > 0) {
       this.onProgress?.setTotal(chaptersToDownload.length)
@@ -265,11 +284,15 @@ export default class Toomics {
       }
 
       // 下载真正需要的新章节
-      let downloadedCount = 0
       for (const chapter of chaptersToDownload) {
-        const imageCount = await this.chapterDownloader.downloadChapter(chapter, (count) => {
-          writeChapterImageCount(metaFile, chapter.metadata, 'url', count)
-        })
+        let imageCount: number | undefined
+        try {
+          imageCount = await this.chapterDownloader.downloadChapter(chapter, (count) => {
+            writeChapterImageCount(metaFile, chapter.metadata, 'url', count)
+          })
+        } catch (error) {
+          stopAfterChapterFailure(chapter.downloadPath, chapter.url, error)
+        }
         downloadedCount++
         // 逐章入库：记录本次实际下载的章节
         if (mangaResultId > 0) {
@@ -295,7 +318,7 @@ export default class Toomics {
     }
 
     // 下载后延时（仅当有实际下载时执行，放在压缩之后避免阻塞归档）
-    if (chaptersToDownload.length > 0) {
+    if (downloadedCount > 0) {
       this.mangaDownloadedCount++
       await this.afterMangaDownload()
       await this.noiseBrowseBetweenManga()

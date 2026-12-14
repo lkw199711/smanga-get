@@ -22,8 +22,17 @@ import {
   TaskPauseError,
 } from '#utils/index'
 import { writeChapterImageCount, writeMangaMetadata } from '#utils/chapter-meta'
-import { findChapterRepairName, pendingChapterRepairs } from '#utils/chapter-repair'
+import {
+  ChapterSourceError,
+  ChapterUnavailableError,
+  blockChapterRepair,
+  findChapterRepairName,
+  isUnavailableChapterStatus,
+  pendingChapterRepairs,
+  stopAfterChapterFailure,
+} from '#utils/chapter-repair'
 import { publishChapterWithArchives } from './chapter-archive-repair.js'
+import { minimumPageSize, readChapterPageFiles } from './chapter-page-audit.js'
 import { tryIndexMangaMetaFile } from '#api/manga'
 import { gentlemanBrowser } from '#api/browser'
 import {
@@ -152,6 +161,7 @@ export default class Gentleman {
   async start() {
     write_log(`[gentleman] ${this.mangaName} 正在分析`)
     const repairs = pendingChapterRepairs(this.mangaPath)
+    const readyRepairs = repairs.size > 0 ? pendingChapterRepairs(this.mangaPath, 'ready') : repairs
 
     // Step 1: 确保 Puppeteer 浏览器实例就绪
     await this.ensureBrowser()
@@ -172,11 +182,17 @@ export default class Gentleman {
     // ── 章节对比 ──
     write_log(`[gentleman] ${this.mangaName} 线上共解析到 ${this.chapters.length} 个章节`)
     const isRepair = (item: ChapterInfo) => this.repairName(item.name, repairs) !== undefined
-    const repairChapters = this.chapters.filter(isRepair).sort((left, right) => {
-      const a = this.repairName(left.name, repairs)!
-      const b = this.repairName(right.name, repairs)!
+    const repairChapters = this.chapters.filter(
+      (item) => this.repairName(item.name, readyRepairs) !== undefined
+    ).sort((left, right) => {
+      const a = this.repairName(left.name, readyRepairs)!
+      const b = this.repairName(right.name, readyRepairs)!
       return a < b ? -1 : a > b ? 1 : 0
     })
+    const matched = new Set(repairChapters.map((item) => this.repairName(item.name, readyRepairs)))
+    for (const repair of readyRepairs) {
+      if (!matched.has(repair)) blockChapterRepair(path.join(this.mangaPath, repair), '线上章节列表未找到')
+    }
     const newChapters = this.limitChaptersToDownload(
       this.chapters.filter((item) => !isRepair(item) && !this.chapterExists(item.name))
     )
@@ -196,7 +212,12 @@ export default class Gentleman {
     for (const item of chaptersToDownload) {
       write_log(`[chapter]${item.name} 正在下载`)
       this.onProgress?.message(`正在下载章节: ${item.name}`)
-      await this.download_chapter_images(item, this.repairName(item.name, repairs))
+      const repairName = this.repairName(item.name, readyRepairs)
+      try {
+        await this.download_chapter_images(item, repairName)
+      } catch (error) {
+        stopAfterChapterFailure(path.join(this.mangaPath, repairName ?? item.name), item.url, error)
+      }
       downloadedCount++
       this.onProgress?.report(`${item.name} 下载完成`)
 
@@ -443,6 +464,7 @@ export default class Gentleman {
       retry?: number
       retryDelayMs?: number
       failFastOnNavigationError?: boolean
+      stopOnMissingChapter?: boolean
     } = {}
   ): Promise<string> {
     const configuredRetry = options.retry ?? this.config.detailPageRetry ?? 3
@@ -457,14 +479,18 @@ export default class Gentleman {
           waitUntil: 'networkidle2',
           timeout: 60 * 1000,
         })
+        const status = response?.status() || 0
+        if (options.stopOnMissingChapter && isUnavailableChapterStatus(status)) {
+          throw new ChapterUnavailableError(url, status)
+        }
         const html = await page.content()
         const title = await page.title().catch(() => '')
-        const status = response?.status() || 0
 
         if (!this.is_challenge_page(html, title, status)) return html
 
         lastError = new Error(`触发站点安全验证 (HTTP ${status || 'unknown'}, title=${title})`)
       } catch (error) {
+        if (error instanceof ChapterUnavailableError) throw error
         lastError = error
         if (options.failFastOnNavigationError && this.is_browser_navigation_error(error)) {
           const message = error instanceof Error ? error.message : String(error)
@@ -758,16 +784,21 @@ export default class Gentleman {
 
         let html: string
         try {
-          html = await this.get_page_html(page, currentUrl, { retry: 1 })
+          html = await this.get_page_html(page, currentUrl, {
+            retry: 1,
+            stopOnMissingChapter: true,
+          })
         } catch (error) {
           if (!this.is_browser_navigation_error(error)) throw error
           if (restartAttempt >= restartLimit) {
             write_log(
-              `[gentleman] ${chapter.name} 第${pageNumber + 1}页连续重启 ${restartLimit} 次仍失败，关闭浏览器并交由任务队列续试`
+              `[gentleman] ${chapter.name} 第${pageNumber + 1}页连续重启 ${restartLimit} 次仍失败`
             )
             page = null
             await this.close_gentleman_browser_forcefully()
-            throw error
+            throw new ChapterSourceError(`${chapter.name} 章节分页无法加载: ${currentUrl}，${error}`, {
+              cause: error,
+            })
           }
 
           restartAttempt++
@@ -782,7 +813,7 @@ export default class Gentleman {
         restartAttempt = 0
         const pageViewUrls = this.get_subpage_view_urls(html, currentUrl)
         if (pageViewUrls.length === 0) {
-          throw new Error(`${chapter.name} 未在章节页找到图片详情页链接: ${currentUrl}`)
+          throw new ChapterSourceError(`${chapter.name} 未在章节页找到图片详情页链接: ${currentUrl}`)
         }
 
         for (const viewUrl of pageViewUrls) {
@@ -833,6 +864,7 @@ export default class Gentleman {
     for (let attempt = 1; attempt <= retry; attempt++) {
       const html = await this.get_page_html(page, viewUrl, {
         failFastOnNavigationError: true,
+        stopOnMissingChapter: true,
       })
       const imageUrl = this.get_view_image_url(html, viewUrl)
       if (imageUrl) return imageUrl
@@ -855,11 +887,12 @@ export default class Gentleman {
     page: GentlemanPage,
     chapter: ChapterInfo,
     viewUrl: string,
-    imageUrl: string
+    imageUrl: string,
+    minimumBytes = 1
   ): Promise<Buffer> {
     await this.wait_for_image_buffer(imageUrl)
     const capturedBuffer = this.take_image_buffer(imageUrl)
-    if (capturedBuffer?.length) return capturedBuffer
+    if (capturedBuffer && capturedBuffer.length >= minimumBytes) return capturedBuffer
 
     const configuredRetry = Number(this.config.detailImageDirectRetry ?? 3)
     const retry = Number.isFinite(configuredRetry) ? Math.max(1, Math.floor(configuredRetry)) : 3
@@ -867,7 +900,10 @@ export default class Gentleman {
     const retryDelay = Number.isFinite(configuredDelay) ? Math.max(0, configuredDelay) : 1_000
     let lastError: unknown = null
 
-    write_log(`[gentleman] ${chapter.name} 原图响应缓存未命中，改用浏览器直接读取: ${viewUrl}`)
+    const cacheProblem = capturedBuffer?.length
+      ? `缓存原图不足 ${minimumBytes} 字节`
+      : '原图响应缓存未命中'
+    write_log(`[gentleman] ${chapter.name} ${cacheProblem}，改用浏览器直接读取: ${viewUrl}`)
 
     for (let attempt = 1; attempt <= retry; attempt++) {
       try {
@@ -888,6 +924,7 @@ export default class Gentleman {
 
         const buffer = await response.buffer()
         if (!buffer.length) throw new Error('响应体为空')
+        if (buffer.length < minimumBytes) throw new Error(`原图仍不足 ${minimumBytes} 字节`)
         write_log(
           `[gentleman] ${chapter.name} 原图直接读取成功 (${buffer.length} bytes): ${viewUrl}`
         )
@@ -903,7 +940,7 @@ export default class Gentleman {
     }
 
     const message = lastError instanceof Error ? lastError.message : String(lastError)
-    throw new Error(`${chapter.name} 原图读取失败: ${imageUrl}, 原因: ${message}`)
+    throw new ChapterSourceError(`${chapter.name} 原图读取失败 ${imageUrl}，${message}`, { cause: lastError })
   }
 
   /**
@@ -922,7 +959,9 @@ export default class Gentleman {
         if (!record.viewUrl || !record.imageUrl || !record.fileName) continue
 
         const imagePath = path.join(downloadPath, record.fileName)
-        if (!fs.existsSync(imagePath) || fs.statSync(imagePath).size <= 0) continue
+        const minimumBytes = isGentlemanNamedCover(record.fileName) ? 1 : minimumPageSize
+        const file = fs.statSync(imagePath, { throwIfNoEntry: false })
+        if (!file?.isFile() || file.size < minimumBytes) continue
         completed.set(record.viewUrl, record)
       } catch {
         // 进程可能在追加 JSONL 时退出；仅忽略不完整的最后一条记录。
@@ -982,12 +1021,12 @@ export default class Gentleman {
     const viewUrls = await this.get_chapter_view_urls(item, pageProgressPath)
     const expectedCount = item.imageNum || viewUrls.length
     if (item.imageNum && viewUrls.length !== item.imageNum) {
-      throw new Error(
+      throw new ChapterSourceError(
         `${item.name} 详情页数量不完整: 页面标注 ${item.imageNum} 张，实际找到 ${viewUrls.length} 个链接`
       )
     }
 
-    if (viewUrls.length === 0) throw new Error(`${item.name} 未找到图片详情页链接`)
+    if (viewUrls.length === 0) throw new ChapterSourceError(`${item.name} 未找到图片详情页链接`)
 
     const completed = this.read_chapter_progress(progressPath, downloadingPath)
     const usedFileNames = new Map<string, string>()
@@ -1061,12 +1100,14 @@ export default class Gentleman {
             if (!this.is_browser_navigation_error(error)) throw error
             if (restartAttempt >= restartLimit) {
               write_log(
-                `[gentleman] ${item.name} 第${index + 1}/${viewUrls.length}张连续重启 ${restartLimit} 次仍失败，关闭浏览器并交由任务队列续试`
+                `[gentleman] ${item.name} 第${index + 1}/${viewUrls.length}张连续重启 ${restartLimit} 次仍失败`
               )
               gentlemanBrowser.remove_image_page(page)
               page = null
               await this.close_gentleman_browser_forcefully()
-              throw error
+              throw new ChapterSourceError(`${item.name} 图片详情页无法加载: ${viewUrl}，${error}`, {
+                cause: error,
+              })
             }
 
             restartAttempt++
@@ -1086,11 +1127,11 @@ export default class Gentleman {
             detailPageLoadCount = 0
           }
         }
-        if (!imageUrl) throw new Error(`${item.name} 未能解析原图: ${viewUrl}`)
-
-        const buffer = await this.get_detail_image_buffer(page, item, viewUrl, imageUrl)
+        if (!imageUrl) throw new ChapterSourceError(`${item.name} 未能解析原图: ${viewUrl}`)
 
         const fileName = this.get_unique_image_file_name(imageUrl, index, usedFileNames, viewUrl)
+        const minimumBytes = isGentlemanNamedCover(fileName) ? 1 : minimumPageSize
+        const buffer = await this.get_detail_image_buffer(page, item, viewUrl, imageUrl, minimumBytes)
         const filePath = path.join(downloadingPath, fileName)
         fs.writeFileSync(filePath, buffer)
 
@@ -1113,9 +1154,16 @@ export default class Gentleman {
     }
 
     if (successCount !== expectedCount) {
-      throw new Error(
+      throw new ChapterSourceError(
         `${item.name} 原图下载不完整: 预期 ${expectedCount} 张，实际 ${successCount} 张`
       )
+    }
+
+    if (repairName) {
+      const currentNames = new Set(viewUrls.map((viewUrl) => completed.get(viewUrl)?.fileName))
+      for (const { name } of await readChapterPageFiles(downloadingPath, false)) {
+        if (!currentNames.has(name)) fs.unlinkSync(path.join(downloadingPath, name))
+      }
     }
 
     await publishChapterWithArchives(

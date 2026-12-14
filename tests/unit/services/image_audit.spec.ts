@@ -46,7 +46,14 @@ test('the Toomics queue task uses configured paths and writes the separate audit
     await queue.run()
     assert.isTrue(fs.existsSync(archive))
     assert.isTrue(hasChapterRepair(path.join(root, 'Download', 'Book', 'Chapter 1')))
-    assert.include(readImageAuditLog(), `已保留缺图 ZIP 并标记待修复 ${archive}`)
+    const log = readImageAuditLog()
+    const chapterLines = log.split('\n').filter((line) => line.includes(archive))
+    assert.lengthOf(chapterLines, 1)
+    assert.include(chapterLines[0], `[toomics][mark] ${archive} | 缺图`)
+    assert.include(chapterLines[0], '已保留 ZIP 并标记待修复')
+    assert.include(log, '[toomics][start] 开始离线缺图检测')
+    assert.include(log, '[toomics][end] 已检查')
+    assert.isTrue(log.endsWith('\n\n'))
     assert.include(listImageAuditLogDates(), new Date().toISOString().slice(0, 10))
   } finally {
     replace_config(config)
@@ -116,9 +123,14 @@ test('audits mark a damaged directory and rebuild a damaged ZIP from the complet
       (await readChapterPageFiles(missingZip, true)).map((page) => page.name).sort(),
       ['00000.jpg', '00001.jpg']
     )
-    assert.isTrue(
-      messages.some((message) => message.includes('重新压缩 ZIP') && message.includes(missingZip))
-    )
+    const rebuilt = messages.filter((message) => message.includes(missingZip))
+    assert.lengthOf(rebuilt, 1)
+    assert.include(rebuilt[0], `[omegascans][warn] ${missingZip} | 缺图`)
+    assert.include(rebuilt[0], '已用完整原图重新压缩 ZIP')
+    assert.include(messages[0], '[omegascans][start]')
+    const lastMessage = messages.at(-1) ?? ''
+    assert.include(lastMessage, '[omegascans][end]')
+    assert.isTrue(lastMessage.endsWith('\n'))
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
@@ -160,7 +172,7 @@ test('legacy chapters still check gaps, empty images, small files, and duplicate
     assert.deepEqual(result, {
       checked: 7,
       incomplete: 4,
-      marked: 3,
+      marked: 4,
       rebuilt: 1,
       deleted: 0,
       warnings: 2,
@@ -172,6 +184,7 @@ test('legacy chapters still check gaps, empty images, small files, and duplicate
     assert.isTrue(hasChapterRepair(path.join(book, 'Gap')))
     assert.isTrue(hasChapterRepair(path.join(book, 'Empty')))
     assert.isTrue(fs.existsSync(path.join(book, 'Suspicious.zip')))
+    assert.isTrue(hasChapterRepair(path.join(book, 'Suspicious')))
     assert.isTrue(fs.existsSync(path.join(book, 'Contiguous.zip')))
     assert.deepEqual(
       (await readChapterPageFiles(recoverableZip, true)).map((file) => file.name).sort(),
@@ -180,12 +193,74 @@ test('legacy chapters still check gaps, empty images, small files, and duplicate
     assert.isTrue(fs.existsSync(path.join(book, 'Raw gap', '00000.jpg')))
     assert.isTrue(hasChapterRepair(path.join(book, 'Raw gap')))
     assert.isTrue(messages.some((message) => message.includes('断号 2')))
-    assert.isTrue(messages.some((message) => message.includes('不足 250 字节')))
-    assert.isTrue(messages.some((message) => message.includes('重复页码 1')))
+    const suspiciousZip = path.join(book, 'Suspicious.zip')
+    const suspiciousLog = messages.filter((message) => message.includes(suspiciousZip))
+    assert.lengthOf(suspiciousLog, 1)
+    assert.include(suspiciousLog[0], `[toomics][mark] ${suspiciousZip}`)
+    assert.include(suspiciousLog[0], '不足 250 字节')
+    assert.include(suspiciousLog[0], '重复页码 1')
+    assert.include(suspiciousLog[0], '已保留 ZIP 并标记待修复')
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
+
+for (const site of ['toomics', 'gentleman', 'omegascans'] as const) {
+  test(`${site} distinguishes empty archives, empty directories, and small images`, async ({
+    assert,
+  }) => {
+    const root = fs.mkdtempSync(path.join(getTestDataRoot(), `image-audit-${site}-empty-`))
+    const downloadBook = path.join(root, 'Download', 'Book')
+    const archiveBook = path.join(root, 'Archive', 'Book')
+    const paidChapter = path.join(downloadBook, 'Paid')
+    const emptyArchive = path.join(archiveBook, 'Zero bytes.zip')
+    const noPagesArchive = path.join(archiveBook, 'No pages.zip')
+    const recoverable = path.join(archiveBook, 'Recoverable.zip')
+    const smallArchive = path.join(archiveBook, 'Small.zip')
+    const messages: string[] = []
+
+    try {
+      fs.mkdirSync(paidChapter, { recursive: true })
+      writePages(path.join(downloadBook, 'Recoverable'), ['00000.jpg'])
+      fs.writeFileSync(path.join(downloadBook, 'Recoverable', 'cover.jpg'), Buffer.alloc(40))
+      fs.mkdirSync(archiveBook, { recursive: true })
+      fs.writeFileSync(emptyArchive, '')
+      const fixture = path.join(root, 'Small')
+      fs.mkdirSync(fixture)
+      fs.writeFileSync(path.join(fixture, 'readme.txt'), 'metadata')
+      await zip_directory(fixture, noPagesArchive)
+      fs.writeFileSync(path.join(fixture, '00000.jpg'), Buffer.alloc(120))
+      await zip_directory(fixture, smallArchive)
+      await zip_directory(fixture, recoverable)
+
+      const result = await auditChapterImages(
+        site,
+        [[
+          { directory: downloadBook, role: 'download', singleManga: true },
+          { directory: archiveBook, role: 'archive', singleManga: true },
+        ]],
+        { deleteMissingArchives: true, log: (message) => messages.push(message) }
+      )
+
+      assert.equal(result.incomplete, 2)
+      assert.equal(result.marked, 3)
+      assert.equal(result.rebuilt, 1)
+      assert.equal(result.errors, 0)
+      assert.equal(fs.statSync(emptyArchive).size, 0)
+      assert.isTrue(hasChapterRepair(path.join(downloadBook, 'Zero bytes')))
+      assert.isTrue(hasChapterRepair(path.join(downloadBook, 'No pages')))
+      assert.isFalse(hasChapterRepair(paidChapter))
+      assert.include(messages, `[${site}][warn] ${paidChapter} | 未发现图片文件`)
+      assert.isTrue(hasChapterRepair(path.join(downloadBook, 'Small')))
+      assert.deepEqual(
+        (await readChapterPageFiles(recoverable, true)).map(({ name }) => name).sort(),
+        ['00000.jpg', 'cover.jpg']
+      )
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+}
 
 test('Gentleman checks legacy ZIP sequences without comparing separate chapter groups', async ({
   assert,
@@ -294,7 +369,7 @@ test('a merged Gentleman chapter checks the ZIPs against the pages routed to eac
     assert.equal(meta.archiveChapters[0].pageSources[0].chapter, sourceName)
     for (const chapter of meta.archiveChapters) delete chapter.pageSources
     fs.writeFileSync(path.join(archiveMetadata, 'meta.json'), JSON.stringify(meta))
-    await zip_directory(normalized, missingZip)
+    fs.writeFileSync(missingZip, '')
     const downloadForRepair = path.join(root, 'new-download')
     const archiveOnly = await auditChapterImages(
       'gentleman',
@@ -317,8 +392,20 @@ test('a merged Gentleman chapter checks the ZIPs against the pages routed to eac
       withoutCount: 0,
       errors: 0,
     })
-    assert.isTrue(fs.existsSync(missingZip))
-    assert.isTrue(hasChapterRepair(path.join(downloadForRepair, 'Book', sourceName)))
+    assert.equal(fs.statSync(missingZip).size, 0)
+    const repairedChapter = path.join(downloadForRepair, 'Book', sourceName)
+    assert.isTrue(hasChapterRepair(repairedChapter))
+    const staged = `${repairedChapter}.downloading`
+    fs.cpSync(path.join(rawBook, sourceName), staged, { recursive: true })
+    await publishChapterWithArchives(staged, repairedChapter, 4, undefined, {
+      archiveRoot: archive,
+      project: (item) => projectGentlemanRepairPages(staged, repairedChapter, item),
+    })
+    assert.deepEqual(
+      (await readChapterPageFiles(missingZip, true)).map((file) => file.name).sort(),
+      ['001.jpg', '002.jpg']
+    )
+    assert.isFalse(hasChapterRepair(repairedChapter))
     assert.isTrue(fs.existsSync(completeZip))
   } finally {
     fs.rmSync(root, { recursive: true, force: true })

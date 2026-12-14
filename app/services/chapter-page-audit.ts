@@ -8,6 +8,15 @@ import { isImageFile } from '../utils/manga-image-names.mjs'
 export const minimumPageSize = 250
 
 export type PageFile = { name: string; size: number }
+
+export function hasNonEmptyChapterPage(files: PageFile[]): boolean {
+  return files.some(({ name, size }) => size > 0 && !isGentlemanNamedCover(name))
+}
+
+export function hasSmallChapterPage(files: PageFile[]): boolean {
+  return files.some(({ name, size }) => size > 0 && size < minimumPageSize && !isGentlemanNamedCover(name))
+}
+
 type PageRange = [firstPage: number, lastPage: number]
 type AuditStatus = 'issue' | 'unverified' | 'verified'
 

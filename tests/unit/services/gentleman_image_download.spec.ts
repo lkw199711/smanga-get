@@ -18,6 +18,8 @@ import { get_config, set_config } from '#utils/index'
 import { hasChapterRepair, markChapterForRepair } from '#utils/chapter-repair'
 import { zip_directory } from '#utils/zip'
 
+const pageBuffer = (text: string) => Buffer.from(text.padEnd(300))
+
 test.group('Gentleman image download', (group) => {
   const root = path.join(getTestDataRoot(), 'unit', 'gentleman-image-download')
   const downloadPath = path.join(root, 'download')
@@ -232,13 +234,13 @@ test.group('Gentleman image download', (group) => {
           if (currentUrl === firstViewUrl) {
             ;(gentlemanBrowser as any).rememberImageBuffer(
               'https://img5.qy0.ru/data/1/1/001.jpg?verify=111--first',
-              Buffer.from('first')
+              pageBuffer('first')
             )
           }
           if (currentUrl === secondViewUrl) {
             ;(gentlemanBrowser as any).rememberImageBuffer(
               'https://img5.qy0.ru/data/1/1/002.jpg?verify=222--second',
-              Buffer.from('second')
+              pageBuffer('second')
             )
           }
           return html
@@ -269,8 +271,8 @@ test.group('Gentleman image download', (group) => {
       'https://img5.qy0.ru/data/1/1/001.jpg?verify=111--first',
       'https://img5.qy0.ru/data/1/1/002.jpg?verify=222--second',
     ])
-    assert.equal(fs.readFileSync(path.join(chapterPath, '001.jpg'), 'utf-8'), 'first')
-    assert.equal(fs.readFileSync(path.join(chapterPath, '002.jpg'), 'utf-8'), 'second')
+    assert.deepEqual(fs.readFileSync(path.join(chapterPath, '001.jpg')), pageBuffer('first'))
+    assert.deepEqual(fs.readFileSync(path.join(chapterPath, '002.jpg')), pageBuffer('second'))
     assert.isFalse(fs.existsSync(path.join(chapterPath, 'old.jpg')))
     assert.isFalse(hasChapterRepair(chapterPath))
     assert.isFalse(fs.existsSync(`${chapterPath}.downloading`))
@@ -314,7 +316,7 @@ test.group('Gentleman image download', (group) => {
             return {
               status: () => 200,
               headers: () => ({ 'content-type': 'image/jpeg' }),
-              buffer: async () => Buffer.from('direct-image'),
+              buffer: async () => pageBuffer('direct-image'),
             }
           }
           return { status: () => 200, headers: () => ({ 'content-type': 'text/html' }) }
@@ -339,7 +341,7 @@ test.group('Gentleman image download', (group) => {
     }
 
     const chapterPath = path.join(downloadPath, 'Direct Buffer Fallback', chapter.name)
-    assert.equal(fs.readFileSync(path.join(chapterPath, '001.jpg'), 'utf-8'), 'direct-image')
+    assert.deepEqual(fs.readFileSync(path.join(chapterPath, '001.jpg')), pageBuffer('direct-image'))
     assert.equal(currentUrl, imageUrl)
     assert.equal(directReferer, viewUrl)
     assert.isTrue(cacheDisabled)
@@ -394,7 +396,7 @@ test.group('Gentleman image download', (group) => {
           allowedRequestPageIds.push(page.id)
         },
       })
-      ;(gentlemanBrowser as any).rememberImageBuffer(imageUrl, Buffer.from(`image-${index + 1}`))
+      ;(gentlemanBrowser as any).rememberImageBuffer(imageUrl, pageBuffer(`image-${index + 1}`))
       return imageUrl
     }
     gentlemanBrowser.new_page = async () => {
@@ -544,9 +546,10 @@ test.group('Gentleman image download', (group) => {
     assert.equal(unexpectedPageCreations, 0)
   })
 
-  test('resumes a marked Gentleman chapter and replaces its organized ZIP after verification', async ({
+  test('resumes a small-image repair and replaces the organized ZIP only after verification', async ({
     assert,
   }) => {
+    set_config({ gentleman: { ...get_config('gentleman'), detailImageDirectRetry: 1 } })
     const service = new Gentleman({
       website: 'gentleman',
       id: 1,
@@ -567,6 +570,7 @@ test.group('Gentleman image download', (group) => {
     const fixture = path.join(root, 'partial-archive')
     fs.mkdirSync(fixture)
     fs.writeFileSync(path.join(fixture, '001.jpg'), Buffer.alloc(300))
+    fs.writeFileSync(path.join(fixture, '002.jpg'), Buffer.alloc(100))
     fs.mkdirSync(archiveMeta, { recursive: true })
     fs.writeFileSync(path.join(archiveMeta, 'meta.json'), JSON.stringify({
       title: 'Resume Test',
@@ -588,13 +592,22 @@ test.group('Gentleman image download', (group) => {
       { directory: organizePath, role: 'organized' },
     ]], { deleteMissingArchives: true, log() {} })
     assert.equal(audit.marked, 1)
+    assert.equal(audit.incomplete, 0)
     assert.deepEqual(fs.readFileSync(archive), oldZip)
     assert.isFalse(fs.existsSync(chapterPath))
     fs.mkdirSync(downloadingPath, { recursive: true })
-    fs.writeFileSync(path.join(downloadingPath, '091.jpg'), 'already-downloaded')
+    const cachedPage = Buffer.alloc(300, 1)
+    const smallPage = Buffer.alloc(100, 2)
+    const repairedPage = Buffer.alloc(300, 2)
+    fs.writeFileSync(path.join(downloadingPath, '091.jpg'), cachedPage)
+    fs.writeFileSync(path.join(downloadingPath, '092.jpg'), smallPage)
+    fs.writeFileSync(path.join(downloadingPath, '099.jpg'), smallPage)
     fs.writeFileSync(
       path.join(downloadingPath, '.gentleman-progress.jsonl'),
-      `${JSON.stringify({ viewUrl: firstViewUrl, imageUrl: firstImageUrl, fileName: '091.jpg' })}\n`
+      [
+        { viewUrl: firstViewUrl, imageUrl: firstImageUrl, fileName: '091.jpg' },
+        { viewUrl: secondViewUrl, imageUrl: secondImageUrl, fileName: '092.jpg' },
+      ].map((record) => `${JSON.stringify(record)}\n`).join('')
     )
 
     const pages = new Map<string, string>([
@@ -608,8 +621,10 @@ test.group('Gentleman image download', (group) => {
       [secondViewUrl, `<img id="picarea" src="${secondImageUrl}">`],
     ])
     const detailPageUrls: string[] = []
+    const directRequests: string[] = []
     const originalNewPage = gentlemanBrowser.new_page
     let createdPages = 0
+    let healthy = false
 
     gentlemanBrowser.new_page = async () => {
       const pageKind = createdPages++ === 0 ? 'list' : 'detail'
@@ -617,6 +632,14 @@ test.group('Gentleman image download', (group) => {
       return {
         goto: async (url: string) => {
           currentUrl = url
+          if (url === secondImageUrl) {
+            directRequests.push(url)
+            return {
+              status: () => 200,
+              headers: () => ({ 'content-type': 'image/jpeg' }),
+              buffer: async () => smallPage,
+            }
+          }
           if (pageKind === 'detail') detailPageUrls.push(url)
           return { status: () => 200 }
         },
@@ -624,18 +647,26 @@ test.group('Gentleman image download', (group) => {
           if (currentUrl === secondViewUrl) {
             ;(gentlemanBrowser as any).rememberImageBuffer(
               secondImageUrl,
-              Buffer.from('newly-downloaded')
+              healthy ? repairedPage : smallPage
             )
           }
           return pages.get(currentUrl) || ''
         },
         title: async () => 'resume test',
+        setCacheEnabled: async () => {},
         close: async () => {},
       } as any
     }
 
     const chapter = { name: chapterName, url: chapterUrl, imageNum: 2, images: [] }
     try {
+      await assert.rejects(async () => {
+        await (service as any).download_chapter_images(chapter, chapterName)
+      }, /原图仍不足 250 字节/)
+      assert.deepEqual(fs.readFileSync(archive), oldZip)
+      assert.isTrue(hasChapterRepair(chapterPath))
+      healthy = true
+
       const rename = fs.renameSync
       const locked = mock.method(fs, 'renameSync', (source: fs.PathLike, target: fs.PathLike) => {
         if (target === archive) throw new Error('archive locked')
@@ -656,9 +687,11 @@ test.group('Gentleman image download', (group) => {
       gentlemanBrowser.new_page = originalNewPage
     }
 
-    assert.deepEqual(detailPageUrls, [secondViewUrl])
-    assert.equal(fs.readFileSync(path.join(chapterPath, '091.jpg'), 'utf-8'), 'already-downloaded')
-    assert.equal(fs.readFileSync(path.join(chapterPath, '092.jpg'), 'utf-8'), 'newly-downloaded')
+    assert.deepEqual(detailPageUrls, [secondViewUrl, secondViewUrl])
+    assert.deepEqual(directRequests, [secondImageUrl])
+    assert.deepEqual(fs.readFileSync(path.join(chapterPath, '091.jpg')), cachedPage)
+    assert.deepEqual(fs.readFileSync(path.join(chapterPath, '092.jpg')), repairedPage)
+    assert.isFalse(fs.existsSync(path.join(chapterPath, '099.jpg')))
     assert.isFalse(fs.existsSync(downloadingPath))
     assert.isFalse(hasChapterRepair(chapterPath))
     assert.deepEqual((await readChapterPageFiles(archive, true)).map(({ name }) => name).sort(), [
@@ -718,7 +751,7 @@ test.group('Gentleman image download', (group) => {
           return { status: () => 200 }
         },
         content: async () => {
-          ;(gentlemanBrowser as any).rememberImageBuffer(imageUrl, Buffer.from('recovered-image'))
+          ;(gentlemanBrowser as any).rememberImageBuffer(imageUrl, pageBuffer('recovered-image'))
           return `<img id="picarea" src="${imageUrl}">`
         },
         title: async () => 'recovered',
@@ -737,7 +770,7 @@ test.group('Gentleman image download', (group) => {
     assert.equal(restartedPageAttempts, 1)
     assert.deepEqual(chapter.images, [imageUrl])
     assert.equal(
-      fs.readFileSync(path.join(downloadPath, 'Frozen Detail', chapter.name, '85.jpg'), 'utf-8'),
+      fs.readFileSync(path.join(downloadPath, 'Frozen Detail', chapter.name, '85.jpg'), 'utf-8').trimEnd(),
       'recovered-image'
     )
   })

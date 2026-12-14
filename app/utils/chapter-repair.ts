@@ -1,7 +1,14 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { chapterDownloadSuffix, write_log } from '#utils/index'
+import {
+  TaskSkipError,
+  chapterDownloadSuffix,
+  isTaskAbortError,
+  isTaskPauseError,
+  isTaskSkipError,
+  write_log,
+} from '#utils/index'
 
 // 与普通下载缓存一样，更新计数、压缩和整理都会跳过该目录。
 export const chapterRepairFolder = `.chapter-repairs${chapterDownloadSuffix}`
@@ -17,6 +24,21 @@ type RepairMark = {
   backupId: string
   minimumPages?: number
   archives?: RepairArchive[]
+  retryAfter?: number
+  checkImageSize?: true
+  blocked?: { reason: string; at: string; chapterUrl?: string; kind: 'source' | 'repair' }
+}
+
+export class ChapterSourceError extends Error {}
+
+export class ChapterUnavailableError extends ChapterSourceError {
+  constructor(url: string, status?: number) {
+    super(status ? `章节页不可用 (HTTP ${status}) ${url}` : `章节页重试后仍无图片 ${url}`)
+  }
+}
+
+export function isUnavailableChapterStatus(status?: number): status is 404 | 410 {
+  return status === 404 || status === 410
 }
 
 function normalizeName(name: string): string {
@@ -70,6 +92,15 @@ function readMark(file: string): RepairMark {
     !/^[0-9a-f-]{36}$/.test(mark.backupId) ||
     (mark.minimumPages !== undefined &&
       (!Number.isSafeInteger(mark.minimumPages) || mark.minimumPages <= 0)) ||
+    (mark.retryAfter !== undefined &&
+      (!Number.isSafeInteger(mark.retryAfter) || mark.retryAfter <= 0)) ||
+    (mark.checkImageSize !== undefined && mark.checkImageSize !== true) ||
+    (mark.blocked !== undefined &&
+      (!mark.blocked ||
+        typeof mark.blocked.reason !== 'string' ||
+        typeof mark.blocked.at !== 'string' ||
+        (mark.blocked.kind !== 'source' && mark.blocked.kind !== 'repair') ||
+        (mark.blocked.chapterUrl !== undefined && typeof mark.blocked.chapterUrl !== 'string'))) ||
     (mark.archives !== undefined &&
       (!Array.isArray(mark.archives) ||
         mark.archives.some((archive) => !isRepairArchive(archive, mark.name))))
@@ -126,7 +157,8 @@ function getRepairMark(chapterPath: string): RepairMark | null {
 export function markChapterForRepair(
   chapterPath: string,
   minimumPages?: number,
-  archive?: RepairArchive
+  archive?: RepairArchive,
+  options?: { checkImageSize?: boolean; blocked?: RepairMark['blocked'] }
 ): boolean {
   const previous = getRepairMark(chapterPath)
   const minimum = Math.max(minimumPages ?? 0, previous?.minimumPages ?? 0) || undefined
@@ -140,7 +172,14 @@ export function markChapterForRepair(
       )
     : -1
   const updatedArchive = archive && JSON.stringify(archives[archiveIndex]) !== JSON.stringify(archive)
-  if (previous && minimum === previous.minimumPages && !updatedArchive) return false
+  const checkImageSize = previous?.checkImageSize || (options?.checkImageSize ? true : undefined)
+  if (
+    previous &&
+    minimum === previous.minimumPages &&
+    checkImageSize === previous.checkImageSize &&
+    !updatedArchive &&
+    !options?.blocked
+  ) return false
   if (archive && !isRepairArchive(archive, path.basename(chapterPath))) {
     throw new Error(`无效的待修复 ZIP ${archive.name}`)
   }
@@ -148,22 +187,62 @@ export function markChapterForRepair(
   fs.mkdirSync(path.dirname(file), { recursive: true })
   if (!fs.lstatSync(path.dirname(file)).isDirectory()) throw new Error(`无效的修复标记目录 ${file}`)
   const mark: RepairMark = {
+    ...previous,
     name: path.basename(chapterPath),
     backupId: previous?.backupId ?? randomUUID(),
     minimumPages: minimum,
+    checkImageSize,
+    blocked: options?.blocked ?? previous?.blocked,
+    retryAfter: options?.blocked ? undefined : previous?.retryAfter,
     archives: !updatedArchive
       ? previous?.archives
       : archiveIndex === -1
         ? [...archives, archive]
         : archives.map((item, index) => index === archiveIndex ? archive : item),
   }
-  const temporary = `${file}.${randomUUID()}.tmp`
-  fs.writeFileSync(temporary, JSON.stringify(mark), 'utf-8')
-  fs.renameSync(temporary, file)
+  writeMark(file, mark)
   return !previous
 }
 
-export function pendingChapterRepairs(mangaPath: string): Set<string> {
+function writeMark(file: string, mark: RepairMark) {
+  const temporary = `${file}.${randomUUID()}.tmp`
+  fs.writeFileSync(temporary, JSON.stringify(mark), 'utf-8')
+  fs.renameSync(temporary, file)
+}
+
+export function blockChapterRepair(
+  chapterPath: string,
+  reason: string,
+  chapterUrl?: string,
+  kind: 'source' | 'repair' = 'source'
+): string {
+  // 原图链接可能带临时签名，标记只保存地址和故障原因。
+  const safeReason = reason.replace(/(https?:\/\/[^\s,，)\]?#]+)[?#][^\s,，)\]]*/g, '$1')
+  markChapterForRepair(chapterPath, undefined, undefined, {
+    blocked: {
+      reason: safeReason,
+      at: new Date().toISOString(),
+      chapterUrl: chapterUrl?.split(/[?#]/, 1)[0],
+      kind,
+    },
+  })
+  write_log(`[chapter repair] ${chapterPath} 已停止自动重试 | ${safeReason}`)
+  return safeReason
+}
+
+export function stopAfterChapterFailure(chapterPath: string, chapterUrl: string, error: unknown): never {
+  if (isTaskAbortError(error) || isTaskPauseError(error) || isTaskSkipError(error)) throw error
+  const sourceFailure = error instanceof ChapterSourceError
+  if (!sourceFailure && !hasChapterRepair(chapterPath)) throw error
+  const reason = error instanceof Error ? error.message : String(error)
+  const safeReason = blockChapterRepair(chapterPath, reason, chapterUrl, sourceFailure ? 'source' : 'repair')
+  throw new TaskSkipError(`${path.basename(chapterPath)} 已记录故障，本次下载结束，跳过打包。 ${safeReason}`)
+}
+
+export function pendingChapterRepairs(
+  mangaPath: string,
+  mode: 'all' | 'ready' | 'blocked' = 'all'
+): Set<string> {
   const directory = path.join(mangaPath, chapterRepairFolder)
   const pending = new Set<string>()
   if (!fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return pending
@@ -171,15 +250,22 @@ export function pendingChapterRepairs(mangaPath: string): Set<string> {
     if (!entry.isFile() || !/^[0-9a-f]{64}\.json$/.test(entry.name)) continue
     const mark = readMark(path.join(directory, entry.name))
     const chapterPath = path.join(mangaPath, mark.name)
-    if (path.basename(markerPath(chapterPath)) === entry.name && getRepairMark(chapterPath)) {
-      pending.add(mark.name)
-    }
+    if (path.basename(markerPath(chapterPath)) !== entry.name) continue
+    const pendingMark = getRepairMark(chapterPath)
+    if (!pendingMark) continue
+    // 兼容旧版延期文件，避免更新后重新刷已失败的章节。
+    const blocked = pendingMark.blocked !== undefined || pendingMark.retryAfter !== undefined
+    if (mode === 'all' || (mode === 'blocked') === blocked) pending.add(mark.name)
   }
   return pending
 }
 
 export function hasChapterRepair(chapterPath: string): boolean {
   return fs.lstatSync(markerPath(chapterPath), { throwIfNoEntry: false })?.isFile() === true
+}
+
+export function chapterRepairChecksImageSize(chapterPath: string): boolean {
+  return getRepairMark(chapterPath)?.checkImageSize === true
 }
 
 export function chapterRepairArchives(chapterPath: string): RepairArchive[] {

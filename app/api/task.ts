@@ -812,6 +812,7 @@ export class MangaTask extends Task {
 
       if (isTaskSkipError(error)) {
         result = 'failed'
+        this.clearRetryCount(task)
         this.failCurrentTask(error)
         write_log(`[Task] 跳过任务: ${getErrorMessage(error)}`)
         return result

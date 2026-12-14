@@ -3,16 +3,28 @@ import path from 'node:path'
 import { mock } from 'node:test'
 import { test } from '@japa/runner'
 import { toomicsBrowser } from '#api/browser'
-import { MangaTask } from '#api/task'
 import { auditChapterImages } from '#services/image-audit'
 import { readChapterPageFiles } from '#services/chapter-page-audit'
-import { PassThroughScheduler } from '#services/scheduler'
 import { ToomicsChapterDownloader } from '#services/toomics/chapter-downloader'
 import { hasToomicsChapterUpdate, toomicsChapterExists } from '#services/toomics/local-chapters'
 import { getTestDataRoot } from '#tests/helpers/test_data_dir'
 import { writeChapterImageCount } from '#utils/chapter-meta'
-import { hasChapterRepair } from '#utils/chapter-repair'
+import { blockChapterRepair, hasChapterRepair } from '#utils/chapter-repair'
 import { zip_directory } from '#utils/zip'
+
+test('Toomics skips the scan when only a blocked chapter remains', ({ assert }) => {
+  const manga = fs.mkdtempSync(path.join(getTestDataRoot(), 'toomics-blocked-'))
+  const chapter = path.join(manga, 'Chapter 1')
+  const compress = path.join(manga, '.compress')
+  try {
+    fs.mkdirSync(`${chapter}.downloading`)
+    blockChapterRepair(chapter, '原图请求失败，HTTP 404')
+    assert.isFalse(hasToomicsChapterUpdate(manga, compress, 1))
+    assert.isTrue(hasToomicsChapterUpdate(manga, compress, 2))
+  } finally {
+    fs.rmSync(manga, { recursive: true, force: true })
+  }
+})
 
 test('Toomics retries a missing last page, resumes cached pages, and publishes only the full chapter', async ({
   assert,
@@ -87,6 +99,7 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     fs.writeFileSync(metaFile, JSON.stringify({ chapters: [legacyChapter, metadata] }))
     fs.mkdirSync(chapter.downloadPath)
     fs.writeFileSync(path.join(chapter.downloadPath, '00000.jpg'), 'previous original')
+    fs.writeFileSync(path.join(chapter.downloadPath, '00001.jpg'), lastPage)
     const archiveMeta = path.join(compressFolder, '.smanga')
     fs.mkdirSync(archiveMeta, { recursive: true })
     fs.writeFileSync(path.join(archiveMeta, 'meta.json'), JSON.stringify({
@@ -99,11 +112,12 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
       { directory: archiveRoot, role: 'archive' },
     ]], { deleteMissingArchives: true, log() {} })
     assert.equal(audit.marked, 1)
+    assert.equal(audit.incomplete, 0)
     assert.deepEqual(fs.readFileSync(archive), oldZip)
     assert.isTrue(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
     await assert.rejects(async () => {
       await newDownloader().downloadChapter(chapter, saveImageCount)
-    }, /缺少第 2 页.*等待续传/)
+    }, /第 2 页 响应不是图片/)
     assert.deepEqual(readChapters(), [legacyChapter, metadata])
     assert.deepEqual(directRequests, [imageUrl(1), imageUrl(1)])
     assert.deepEqual(completed, [])
@@ -120,23 +134,10 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     }, /缺少末页标记/)
     assert.deepEqual(fs.readdirSync(path.join(cacheFolder, 'images')), ['00000.jpg'])
 
-    let taskAttempts = 0
-    const queue = new MangaTask([{ website: 'toomics', id: 1, name: 'Resume test' }], () => {
-      taskAttempts++
-      if (taskAttempts > 1) {
-        listTruncated = false
-        lastPageAvailable = true
-        signature++
-      }
-      return {
-        async start() {
-          await newDownloader().downloadChapter(chapter, saveImageCount)
-        },
-      }
-    })
-    queue.scheduler = new PassThroughScheduler()
-    await queue.run()
-    assert.equal(taskAttempts, 2)
+    listTruncated = false
+    lastPageAvailable = true
+    signature++
+    await newDownloader().downloadChapter(chapter, saveImageCount)
     assert.lengthOf(directRequests, 3)
     assert.equal(directRequests[2], imageUrl(1))
     assert.deepEqual(completed, ['Chapter 1 下载完成'])

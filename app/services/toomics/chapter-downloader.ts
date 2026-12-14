@@ -1,9 +1,15 @@
-import { delay, end_app, write_log, TaskAbortError } from '#utils/index'
+import { delay, end_app, isTaskPauseError, write_log, TaskAbortError } from '#utils/index'
 import { humanScroll, randomMouseMove, fastScroll } from '#utils/human'
 import { toomicsBrowser } from '#api/browser'
+import {
+  ChapterSourceError,
+  ChapterUnavailableError,
+  isUnavailableChapterStatus,
+} from '#utils/chapter-repair'
 import type { Page } from 'rebrowser-puppeteer'
 import { minimumPageSize, ToomicsChapterCache } from './chapter-cache.js'
 import { hasCompleteToomicsImageList, readToomicsViewerImages } from './viewer.js'
+import { ToomicsBrowserSession } from './browser-session.js'
 
 export interface ChapterInfo {
   chapterName: string
@@ -31,11 +37,20 @@ export class ToomicsChapterDownloader {
   ): Promise<number | undefined> {
     const { chapterName, url, downloadPath, doNotDownload } = chapter
     const cache = doNotDownload ? null : new ToomicsChapterCache(downloadPath, url)
-    let missingPages: number[] = []
+    let failures: string[] = []
 
     for (let attempt = 0; attempt <= this.options.maxRetry; attempt++) {
-      const result = await this.downloadChapterOnce(chapter, cache)
-      missingPages = result.missingPages
+      let result: Awaited<ReturnType<ToomicsChapterDownloader['downloadChapterOnce']>>
+      try {
+        result = await this.downloadChapterOnce(chapter, cache)
+      } catch (error) {
+        if (!(error instanceof ChapterSourceError) || error instanceof ChapterUnavailableError ||
+            attempt === this.options.maxRetry) throw error
+        write_log(`[chapter download] ${error.message}`)
+        continue
+      }
+      const { missingPages } = result
+      failures = result.failures
       if (missingPages.length === 0) {
         if (!cache) return
 
@@ -54,13 +69,13 @@ export class ToomicsChapterDownloader {
       write_log(`[chapter download] ${chapterName} 缺少第 ${missingPages.join('、')} 页`)
     }
 
-    throw new Error(`${chapterName} 缺少第 ${missingPages.join('、')} 页，已保留临时目录，等待续传`)
+    throw new ChapterSourceError(`${chapterName} 原图加载失败，已保留临时目录: ${failures.join('、')}`)
   }
 
   private async downloadChapterOnce(
     chapter: ChapterInfo,
     cache: ToomicsChapterCache | null
-  ): Promise<{ imageCount: number; missingPages: number[] }> {
+  ): Promise<{ imageCount: number; missingPages: number[]; failures: string[] }> {
     const { chapterName, url } = chapter
     const { onProgress, mangaUrl, scrollStep, scrollDelay, fastScrollDurationMs } = this.options
     const chapterPage = await toomicsBrowser.new_page()
@@ -70,13 +85,24 @@ export class ToomicsChapterDownloader {
     try {
       onProgress?.message(`正在下载章节: ${chapterName}`)
       const viewerUrl = `${url}/viewer/S`
-      const response = await chapterPage.goto(viewerUrl, {
-        waitUntil: 'networkidle2',
-        timeout: 60_000,
-        referer: mangaUrl,
-      })
+      const response = await chapterPage
+        .goto(viewerUrl, { waitUntil: 'networkidle2', timeout: 60_000, referer: mangaUrl })
+        .catch((error: unknown) => {
+          const reason = error instanceof Error ? error.message : String(error)
+          throw new ChapterSourceError(`${chapterName} 章节页打开失败，${reason}`, { cause: error })
+        })
       if (response && !response.ok()) {
-        throw new Error(`${chapterName} 章节页请求失败 (HTTP ${response.status()})`)
+        const status = response.status()
+        if (isUnavailableChapterStatus(status)) {
+          if (!cache) return { imageCount: 0, missingPages: [], failures: [] }
+          throw new ChapterUnavailableError(viewerUrl, status)
+        }
+        if (status === 401 || status === 403) {
+          throw Object.assign(new TaskAbortError(`${chapterName} 章节页访问受限 (HTTP ${status})`), {
+            debugPage: chapterPage,
+          })
+        }
+        throw new ChapterSourceError(`${chapterName} 章节页请求失败 (HTTP ${status})`)
       }
       await toomicsBrowser.save_cookie()
 
@@ -87,7 +113,7 @@ export class ToomicsChapterDownloader {
         await fastScroll(chapterPage, fastScrollDurationMs, scrollStep, scrollDelay)
         await randomMouseMove(chapterPage)
         onProgress?.report(`${chapterName} 足迹浏览完成`)
-        return { imageCount: 0, missingPages: [] }
+        return { imageCount: 0, missingPages: [], failures: [] }
       }
 
       // 首次下载通过阅读器触发懒加载，续传直接检查已缓存页和缺失页。
@@ -104,32 +130,46 @@ export class ToomicsChapterDownloader {
         throw Object.assign(new TaskAbortError(message), { debugPage: chapterPage })
       }
       if (images.length === 0) {
-        const message = `${chapterName} 章节图片列表为空，请检查登录和页面状态后重试`
-        throw Object.assign(new TaskAbortError(message), { debugPage: chapterPage })
+        await ToomicsBrowserSession.pauseIfMobileVerificationVisible(chapterPage, viewerUrl, chapterName)
+        if (/\/(?:login|signin)(?:\/|$|[?#])/i.test(chapterPage.url?.() ?? viewerUrl)) {
+          throw Object.assign(new TaskAbortError(`${chapterName} 章节页跳转到登录页`), {
+            debugPage: chapterPage,
+          })
+        }
+        throw new ChapterSourceError(`${chapterName} 章节页未返回任何图片`)
       }
       if (!hasCompleteToomicsImageList(images)) {
-        throw new Error(`${chapterName} 章节图片页码不连续或缺少末页标记，等待重试`)
+        throw new ChapterSourceError(`${chapterName} 章节图片页码不连续或缺少末页标记`)
       }
 
       cache.prepare(images.map((image) => image.url))
       onProgress?.message(`正在保存 ${chapterName} 图片 (共 ${images.length} 张)`)
       const missingPages: number[] = []
+      const failures: string[] = []
       for (const { index, url: imageUrl } of images) {
         if (cache.hasImage(index)) continue
 
         let buffer: Buffer | null = toomicsBrowser.buffs[imageUrl]
+        let reason = '未找到原图链接'
         if (imageUrl && (!buffer || buffer.length < minimumPageSize)) {
-          buffer = await this.downloadImageDirectly(imageUrl, url)
+          try {
+            buffer = await this.downloadImageDirectly(imageUrl, url)
+            reason = `响应仅 ${buffer.length} 字节，低于 ${minimumPageSize} 字节`
+          } catch (error) {
+            buffer = null
+            reason = error instanceof Error ? error.message : String(error)
+          }
         }
         if (buffer && buffer.length >= minimumPageSize) {
           cache.saveImage(index, buffer)
         } else {
           missingPages.push(index + 1)
+          failures.push(`第 ${index + 1} 页 ${reason}`)
         }
       }
-      return { imageCount: images.length, missingPages }
+      return { imageCount: images.length, missingPages, failures }
     } catch (error) {
-      keepPageForDebugging = error instanceof TaskAbortError
+      keepPageForDebugging = error instanceof TaskAbortError || isTaskPauseError(error)
       throw error
     } finally {
       if (!keepPageForDebugging) await chapterPage.close().catch(() => {})
@@ -167,9 +207,9 @@ export class ToomicsChapterDownloader {
   }
 
   /** 使用阅读页会话直接补抓浏览器缓冲区中缺失的图片。 */
-  private async downloadImageDirectly(imageUrl: string, referer: string): Promise<Buffer | null> {
+  private async downloadImageDirectly(imageUrl: string, referer: string): Promise<Buffer> {
     const page = await toomicsBrowser.new_page()
-    if (!page) return null
+    if (!page) throw new Error('无法打开原图页签')
 
     try {
       await page.setExtraHTTPHeaders({
@@ -183,16 +223,17 @@ export class ToomicsChapterDownloader {
         timeout: 30_000,
         referer,
       })
-      if (!response?.ok()) return null
+      if (!response) throw new Error('未收到图片响应')
+      if (!response.ok()) throw new Error(`HTTP ${response.status()}`)
 
       const type = response.headers()['content-type']?.split(';')[0].trim().toLowerCase()
-      if (type && !type.startsWith('image/') && type !== 'application/octet-stream') return null
+      if (type && !type.startsWith('image/') && type !== 'application/octet-stream') {
+        throw new Error(`响应不是图片 (Content-Type: ${type})`)
+      }
 
       const buffer = await response.buffer()
       await toomicsBrowser.save_cookie(false)
       return buffer
-    } catch {
-      return null
     } finally {
       await page.close().catch(() => {})
     }

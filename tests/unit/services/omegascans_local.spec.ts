@@ -2,11 +2,12 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { mock } from 'node:test'
 import { test } from '@japa/runner'
-import { mangaTask } from '#api/task'
+import { MangaTask, mangaTask } from '#api/task'
 import OmegaScans from '#services/omegascans'
 import OmegaScansUpdate from '#services/omegascans-update'
 import { auditChapterImages } from '#services/image-audit'
 import { readChapterPageFiles } from '#services/chapter-page-audit'
+import { PassThroughScheduler } from '#services/scheduler'
 import { omegascansBrowser } from '#api/browser'
 import {
   countLocalChapters,
@@ -15,9 +16,18 @@ import {
 } from '#services/omegascans_local'
 import { getTestDataDir, getTestDataRoot } from '#tests/helpers/test_data_dir'
 import { writeChapterImageCount } from '#utils/chapter-meta'
-import { hasChapterRepair, markChapterForRepair } from '#utils/chapter-repair'
+import { chapterRepairFolder, hasChapterRepair, markChapterForRepair, pendingChapterRepairs } from '#utils/chapter-repair'
 import { get_config, set_config } from '#utils/index'
 import { zip_directory } from '#utils/zip'
+
+function unblockOnlyChapter(manga: string) {
+  const folder = path.join(manga, chapterRepairFolder)
+  const [name] = fs.readdirSync(folder)
+  const file = path.join(folder, name)
+  const mark = JSON.parse(fs.readFileSync(file, 'utf-8'))
+  delete mark.blocked
+  fs.writeFileSync(file, JSON.stringify(mark))
+}
 
 test.group('OmegaScans local chapters', (group) => {
   const root = path.join(getTestDataRoot(), 'unit', 'omegascans-local')
@@ -235,7 +245,7 @@ test.group('OmegaScans local chapters', (group) => {
             return {
               ok: () => true,
               headers: () => ({ 'content-type': 'image/jpeg' }),
-              buffer: async () => (failed ? Buffer.alloc(0) : Buffer.from(url)),
+              buffer: async () => (failed ? Buffer.alloc(0) : Buffer.from(url.padEnd(300))),
             }
           },
           async content() {
@@ -272,8 +282,8 @@ test.group('OmegaScans local chapters', (group) => {
       assert.deepEqual(readChapters(), [{ ...chapter, imageCount: 2 }, legacyChapter])
       assert.deepEqual(imageRequests, [firstUrl, secondUrl, secondUrl, secondUrl, secondUrl])
       assert.deepEqual(fs.readdirSync(chapterPath).sort(), ['00000.jpg', '00001.jpg'])
-      assert.equal(fs.readFileSync(path.join(chapterPath, '00000.jpg'), 'utf-8'), firstUrl)
-      assert.equal(fs.readFileSync(path.join(chapterPath, '00001.jpg'), 'utf-8'), secondUrl)
+      assert.equal(fs.readFileSync(path.join(chapterPath, '00000.jpg'), 'utf-8').trimEnd(), firstUrl)
+      assert.equal(fs.readFileSync(path.join(chapterPath, '00001.jpg'), 'utf-8').trimEnd(), secondUrl)
       assert.isFalse(fs.existsSync(temporaryPath))
       assert.isFalse(hasChapterRepair(chapterPath))
       assert.isFalse(await retry.check_update())
@@ -288,18 +298,194 @@ test.group('OmegaScans local chapters', (group) => {
     }
   })
 
-  test('a ZIP-only chapter stays archived until the completed manga scan and download repair it', async ({
+  test('an unavailable repair chapter stops page requests and keeps its empty ZIP', async ({
+    assert,
+  }) => {
+    set_config({ omegascans: { ...originalConfig, downloadPath, compressPath, e2eFastMode: true } })
+    const chapter = { name: 'Chapter 99', slug: 'chapter-99' }
+    const localChapter = path.join(mangaFolder, chapter.name)
+    const zip = path.join(mangaCompressFolder, `${chapter.name}.zip`)
+    fs.writeFileSync(zip, '')
+    markChapterForRepair(localChapter, 1, { location: 'archive', name: path.basename(zip) })
+    const service = new OmegaScans({ website: 'omegascans', name: mangaName })
+    service.meta = { slug: 'test-manga' }
+    let requests = 0
+    let status = 404
+    service.page_open = async () => {
+      service.page = {
+        async goto() {
+          requests++
+          return { status: () => status }
+        },
+        content: async () => '',
+        close: async () => {},
+      }
+    }
+    const saveCookie = mock.method(omegascansBrowser, 'save_cookie', async () => {})
+    try {
+      await assert.rejects(async () => {
+        await service.download_chapter(chapter, undefined, chapter.name)
+      }, /HTTP 404/)
+      assert.equal(requests, 1)
+
+      status = 200
+      await assert.rejects(async () => {
+        await service.download_chapter(chapter, undefined, chapter.name)
+      }, /重试后仍无图片/)
+      assert.equal(requests, 5)
+      assert.isTrue(hasChapterRepair(localChapter))
+      assert.equal(fs.statSync(zip).size, 0)
+      assert.isFalse(fs.existsSync(`${localChapter}.downloading`))
+    } finally {
+      saveCookie.mock.restore()
+    }
+  })
+
+  test('a first download with broken source images marks the chapter and ends without requeueing or compressing', async ({
+    assert,
+  }) => {
+    set_config({
+      omegascans: { ...originalConfig, downloadPath, compressPath, e2eFastMode: true, autoCompress: true },
+    })
+    const chapter = { id: 7, name: 'Chapter 7', slug: 'chapter-7', price: 0 }
+    const chapterPath = path.join(mangaFolder, chapter.name)
+    const service = new OmegaScans({ website: 'omegascans', name: mangaName, chapterCount: 1 })
+    service.get_meta = async () => {
+      service.meta = { slug: 'test-manga', title: mangaName, chapters: [chapter] }
+    }
+    service.page_open = async () => {
+      service.page = {
+        goto: async () => null,
+        content: async () => '<img src="https://example.test/uploads/broken.jpg">',
+        close: async () => {},
+      }
+    }
+    let attempts = 0
+    service.download_image = async (_url, file) => {
+      attempts++
+      fs.writeFileSync(file, Buffer.alloc(90))
+    }
+    const compress = mock.method(service, 'compress_manga', async () => {})
+    const saveCookie = mock.method(omegascansBrowser, 'save_cookie', async () => {})
+    const ensureBrowser = mock.method(omegascansBrowser, 'ensureBrowser', async () => null)
+    const newPage = mock.method(omegascansBrowser, 'new_page', async () => ({}))
+    const tasks: number[] = []
+    const queue = new MangaTask([
+      { website: 'omegascans', id: 7, name: mangaName },
+      { website: 'omegascans', id: 8, name: 'Next manga' },
+    ], (task) => {
+      tasks.push(Number(task.id))
+      return task.id === 7 ? service : { async start() {} }
+    })
+    queue.scheduler = new PassThroughScheduler()
+    try {
+      await queue.run()
+      assert.deepEqual(tasks, [7, 8])
+      assert.equal(attempts, 3)
+      assert.equal(compress.mock.callCount(), 0)
+      assert.isFalse(fs.existsSync(chapterPath))
+      assert.deepEqual([...pendingChapterRepairs(mangaFolder, 'blocked')], [chapter.name])
+      assert.isFalse(await service.check_update())
+      service.chapterCount = 2
+      assert.isTrue(await service.check_update())
+    } finally {
+      newPage.mock.restore()
+      ensureBrowser.mock.restore()
+      saveCookie.mock.restore()
+      compress.mock.restore()
+    }
+  })
+
+  test('undersized pages schedule a repair without demanding extra pages or replacing the ZIP with small images', async ({
+    assert,
+  }) => {
+    set_config({
+      omegascans: { ...originalConfig, downloadPath, compressPath, e2eFastMode: true, autoCompress: false },
+    })
+    const chapter = { id: 21, name: 'Chapter 20', slug: 'chapter-20', price: 0 }
+    const rawChapter = path.join(mangaFolder, chapter.name)
+    const archive = path.join(mangaCompressFolder, `${chapter.name}.zip`)
+    const source = path.join(root, 'small-archive-source')
+    fs.mkdirSync(source)
+    fs.writeFileSync(path.join(source, '00000.jpg'), Buffer.alloc(300, 1))
+    fs.writeFileSync(path.join(source, '00001.jpg'), Buffer.alloc(100, 2))
+    await zip_directory(source, archive)
+    const oldArchive = fs.readFileSync(archive)
+    const messages: string[] = []
+    const audit = () => auditChapterImages('omegascans', [[
+      { directory: downloadPath, role: 'download' },
+      { directory: compressPath, role: 'archive' },
+    ]], { deleteMissingArchives: true, log: (message) => messages.push(message) })
+    const firstAudit = await audit()
+    assert.equal(firstAudit.incomplete, 0)
+    assert.equal(firstAudit.marked, 1)
+
+    const service = new OmegaScans({ website: 'omegascans', id: 1, name: mangaName, chapterCount: 1 })
+    service.get_meta = async () => {
+      service.meta = { slug: 'test-manga', title: mangaName, chapters: [chapter] }
+    }
+    service.page_open = async () => {
+      service.page = {
+        goto: async () => null,
+        content: async () =>
+          '<img src="https://example.test/uploads/first.jpg"><img src="https://example.test/uploads/second.jpg">',
+        close: async () => {},
+      }
+    }
+    const requests: string[] = []
+    let healthy = false
+    service.download_image = async (url, file) => {
+      const name = path.basename(url)
+      requests.push(name)
+      fs.writeFileSync(file, Buffer.alloc(healthy || name === 'first.jpg' ? 300 : 100))
+    }
+    let now = Date.now()
+    const clock = mock.method(Date, 'now', () => now)
+    const saveCookie = mock.method(omegascansBrowser, 'save_cookie', async () => {})
+    const ensureBrowser = mock.method(omegascansBrowser, 'ensureBrowser', async () => null)
+    const newPage = mock.method(omegascansBrowser, 'new_page', async () => ({}))
+    try {
+      await assert.rejects(() => service.start(), /低于 250 字节/)
+      assert.deepEqual(fs.readFileSync(archive), oldArchive)
+      assert.isFalse(fs.existsSync(rawChapter))
+      assert.isTrue(hasChapterRepair(rawChapter))
+      assert.deepEqual([...pendingChapterRepairs(mangaFolder, 'ready')], [])
+      assert.equal((await audit()).marked, 0)
+      assert.isTrue(messages.some((message) => message.includes('已有待修复标记')))
+      await service.start()
+      assert.deepEqual(requests, ['first.jpg', 'second.jpg', 'second.jpg', 'second.jpg'])
+
+      healthy = true
+      now += 24 * 60 * 60 * 1000
+      await service.start()
+      assert.deepEqual(requests, ['first.jpg', 'second.jpg', 'second.jpg', 'second.jpg'])
+      unblockOnlyChapter(mangaFolder)
+      await service.start()
+      assert.deepEqual(requests, ['first.jpg', 'second.jpg', 'second.jpg', 'second.jpg', 'second.jpg'])
+      assert.deepEqual(
+        (await readChapterPageFiles(archive, true)).map(({ name, size }) => [name, size]).sort(),
+        [['00000.jpg', 300], ['00001.jpg', 300]]
+      )
+      assert.isFalse(hasChapterRepair(rawChapter))
+    } finally {
+      newPage.mock.restore()
+      ensureBrowser.mock.restore()
+      saveCookie.mock.restore()
+      clock.mock.restore()
+    }
+  })
+
+  test('an empty legacy ZIP is retained until a completed manga can repair its original filename', async ({
     assert,
   }) => {
     const missingDownloadPath = path.join(root, 'missing-download')
     const book = path.join(missingDownloadPath, mangaName)
-    const chapter = { id: 1, name: 'Chapter 1', slug: 'chapter-1' }
-    const chapterPath = path.join(book, chapter.name)
-    const archive = path.join(mangaCompressFolder, `${chapter.name}.ZIP`)
+    const chapter = { id: 1, name: 'Chapter 195', sourceName: 'Chapter 19.5', slug: 'chapter-19-5', price: 0 }
+    const chapterPath = path.join(book, chapter.sourceName)
+    const archive = path.join(mangaCompressFolder, `${chapter.sourceName}.ZIP`)
     const zipSource = path.join(root, 'zip-source')
-    const metadata = { status: 'Completed', chapters: [{ ...chapter, imageCount: 2 }] }
+    const metadata = { status: 'Completed', chapters: [chapter] }
     fs.mkdirSync(zipSource)
-    fs.writeFileSync(path.join(zipSource, '00001.jpg'), Buffer.alloc(300))
     fs.mkdirSync(path.join(mangaCompressFolder, '.smanga'))
     fs.writeFileSync(
       path.join(mangaCompressFolder, '.smanga', 'meta.json'),
@@ -373,7 +559,13 @@ test.group('OmegaScans local chapters', (group) => {
     assert.lengthOf(queued, 1)
 
     const service = new OmegaScans(queued[0])
-    service.meta = { slug: 'test-manga' }
+    service.get_meta = async () => {
+      service.meta = {
+        slug: 'test-manga',
+        title: mangaName,
+        chapters: [chapter, { id: 2, name: 'Chapter 195', sourceName: 'Chapter 195', price: 2 }],
+      }
+    }
     service.page_open = async () => {
       service.page = {
         goto: async () => {},
@@ -391,15 +583,18 @@ test.group('OmegaScans local chapters', (group) => {
       fs.writeFileSync(file, Buffer.alloc(300))
     }
     const saveCookie = mock.method(omegascansBrowser, 'save_cookie', async () => {})
+    const ensureBrowser = mock.method(omegascansBrowser, 'ensureBrowser', async () => null)
+    const newPage = mock.method(omegascansBrowser, 'new_page', async () => ({}))
     try {
       await assert.rejects(async () => {
-        await service.download_chapter(chapter)
+        await service.start()
       }, /第 2\/2 张图片下载失败/)
       assert.deepEqual(fs.readFileSync(archive), originalZip)
       assert.isTrue(hasChapterRepair(chapterPath))
       assert.isFalse(fs.existsSync(chapterPath))
 
       available = true
+      unblockOnlyChapter(book)
       const renameSync = fs.renameSync
       const replaceZip = mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
         if (to === archive) throw new Error('ZIP is locked')
@@ -407,7 +602,7 @@ test.group('OmegaScans local chapters', (group) => {
       })
       try {
         await assert.rejects(async () => {
-          await service.download_chapter(chapter)
+          await service.start()
         }, /ZIP is locked/)
       } finally {
         replaceZip.mock.restore()
@@ -416,15 +611,19 @@ test.group('OmegaScans local chapters', (group) => {
       assert.isTrue(hasChapterRepair(chapterPath))
       assert.isFalse(fs.existsSync(chapterPath))
 
-      assert.isTrue(await service.download_chapter(chapter))
+      unblockOnlyChapter(book)
+      await service.start()
       assert.deepEqual(
         (await readChapterPageFiles(archive, true)).map((file) => file.name).sort(),
         ['00000.jpg', '00001.jpg']
       )
       assert.deepEqual(requests, ['first.jpg', 'second.jpg', 'second.jpg', 'second.jpg', 'second.jpg'])
       assert.isFalse(hasChapterRepair(chapterPath))
+      assert.isFalse(fs.existsSync(path.join(book, chapter.name)))
       assert.isFalse(await service.check_update())
     } finally {
+      newPage.mock.restore()
+      ensureBrowser.mock.restore()
       saveCookie.mock.restore()
     }
   })

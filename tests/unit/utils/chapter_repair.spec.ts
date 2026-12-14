@@ -3,6 +3,7 @@ import path from 'node:path'
 import { test } from '@japa/runner'
 import {
   chapterRepairFolder,
+  blockChapterRepair,
   markChapterForRepair,
   pendingChapterRepairs,
   publishChapterDirectory,
@@ -30,6 +31,36 @@ test('failed repair restores the old chapter and a successful publication clears
     publishChapterDirectory(staged, chapter, 2)
     assert.deepEqual(fs.readdirSync(chapter).sort(), ['00000.jpg', '00001.jpg'])
     assert.deepEqual(fs.readdirSync(path.join(manga, chapterRepairFolder)), [])
+  } finally {
+    fs.rmSync(manga, { force: true, recursive: true })
+  }
+})
+
+test('a blocked repair retains its source reason after another audit', ({ assert }) => {
+  const manga = fs.mkdtempSync(path.join(getTestDataRoot(), 'chapter-blocked-'))
+  const chapter = path.join(manga, 'Chapter 3')
+  try {
+    markChapterForRepair(chapter, 2, { location: 'archive', name: 'Chapter 3.zip' })
+    blockChapterRepair(chapter, 'HTTP 404 https://cdn.example.test/image.jpg?token=secret', 'https://example.test/chapter/3?session=secret')
+    markChapterForRepair(chapter, 3)
+    assert.deepEqual([...pendingChapterRepairs(manga)], ['Chapter 3'])
+    assert.deepEqual([...pendingChapterRepairs(manga, 'ready')], [])
+    assert.deepEqual([...pendingChapterRepairs(manga, 'blocked')], ['Chapter 3'])
+
+    const folder = path.join(manga, chapterRepairFolder)
+    const [file] = fs.readdirSync(folder)
+    const mark = JSON.parse(fs.readFileSync(path.join(folder, file), 'utf-8'))
+    assert.deepEqual(mark.archives, [{ location: 'archive', name: 'Chapter 3.zip' }])
+    assert.equal(mark.minimumPages, 3)
+    assert.equal(mark.blocked.reason, 'HTTP 404 https://cdn.example.test/image.jpg')
+    assert.equal(mark.blocked.chapterUrl, 'https://example.test/chapter/3')
+    assert.equal(mark.blocked.kind, 'source')
+
+    // 升级前已到期的延期记录也不得重新进入扫描队列。
+    delete mark.blocked
+    mark.retryAfter = 1
+    fs.writeFileSync(path.join(folder, file), JSON.stringify(mark))
+    assert.deepEqual([...pendingChapterRepairs(manga, 'ready')], [])
   } finally {
     fs.rmSync(manga, { force: true, recursive: true })
   }

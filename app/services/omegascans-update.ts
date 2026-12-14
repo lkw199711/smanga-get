@@ -3,7 +3,7 @@ import { omegascansBrowser } from '#api/browser'
 import { mangaTask } from '#api/task'
 import fs, { writeFileSync } from 'node:fs'
 import path from 'node:path'
-import { countLocalChapters } from '#services/omegascans_local'
+import { countHandledOmegaChapters } from '#services/omegascans_local'
 import { pendingChapterRepairs } from '#utils/chapter-repair'
 
 export default class OmegaScansUpdate {
@@ -90,10 +90,10 @@ export default class OmegaScansUpdate {
 
         // 计算可下载的章节数
         manga.chapterCount = chaptersCount - paidChapters.length
-        if (pendingChapterRepairs(mangaFolder).size > 0) return true
+        if (pendingChapterRepairs(mangaFolder, 'ready').size > 0) return true
 
         // 入队前比对：本地已下载 >= 可下载章节数 → 无更新，跳过不入队
-        const localCount = countLocalChapters(mangaFolder, mangaCompressFolder)
+        const localCount = countHandledOmegaChapters(mangaFolder, mangaCompressFolder)
         if (localCount >= manga.chapterCount) return
 
         if (fs.existsSync(metaFile)) {

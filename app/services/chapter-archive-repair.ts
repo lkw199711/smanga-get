@@ -1,10 +1,22 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { chapterRepairArchives, publishChapterDirectory, type RepairArchive } from '#utils/chapter-repair'
+import {
+  ChapterSourceError,
+  chapterRepairArchives,
+  chapterRepairChecksImageSize,
+  publishChapterDirectory,
+  type RepairArchive,
+} from '#utils/chapter-repair'
 import { write_log } from '#utils/index'
 import { zip_directory, zipFiles } from '#utils/zip'
-import { checkNumberedPageFiles, findGentlemanPageGaps, readChapterPageFiles } from './chapter-page-audit.js'
+import {
+  checkNumberedPageFiles,
+  findGentlemanPageGaps,
+  hasNonEmptyChapterPage,
+  hasSmallChapterPage,
+  readChapterPageFiles,
+} from './chapter-page-audit.js'
 
 /** Build every replacement before publishing either the new chapter or its archives. */
 export async function publishChapterWithArchives(
@@ -19,6 +31,10 @@ export async function publishChapterWithArchives(
     project?: (archive: RepairArchive) => Map<string, string>
   }
 ) {
+  const checkImageSize = chapterRepairChecksImageSize(chapterPath)
+  if (checkImageSize && hasSmallChapterPage(await readChapterPageFiles(staged, false))) {
+    throw new ChapterSourceError(`修复后的章节仍含体积异常的图片: ${chapterPath}`)
+  }
   const archives = chapterRepairArchives(chapterPath)
   if (!archives.length) {
     publishChapterDirectory(staged, chapterPath, imageCount, saveImageCount)
@@ -54,6 +70,9 @@ export async function publishChapterWithArchives(
       }
 
       const files = await readChapterPageFiles(temporary, true)
+      if (checkImageSize && hasSmallChapterPage(files)) {
+        throw new ChapterSourceError(`新 ZIP 仍含体积异常的章节图片: ${target}`)
+      }
       const names = new Set(files.filter((file) => file.size > 0).map((file) => file.name))
       const needed = pages?.size ?? imageCount
       const numbered = options?.numbered ? checkNumberedPageFiles(files, needed) : undefined
@@ -68,9 +87,12 @@ export async function publishChapterWithArchives(
         throw new Error(`修复后的 ZIP 未通过完整性检查: ${target}`)
       }
       if (original) {
-        if (pages) {
+        if (pages && original.size > 0) {
           const oldFiles = await readChapterPageFiles(target, true)
-          if (oldFiles.some((file) => file.size > 0 && !names.has(file.name))) {
+          if (
+            hasNonEmptyChapterPage(oldFiles) &&
+            oldFiles.some((file) => file.size > 0 && !names.has(file.name))
+          ) {
             throw new Error(`整理映射未覆盖 ZIP 中原有的图片: ${target}`)
           }
         }

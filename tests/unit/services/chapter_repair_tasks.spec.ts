@@ -10,7 +10,12 @@ import { ToomicsBrowserSession } from '#services/toomics/browser-session'
 import { ToomicsChapterDownloader, type ChapterInfo } from '#services/toomics/chapter-downloader'
 import { ToomicsMetaFetcher } from '#services/toomics/meta-fetcher'
 import { getTestDataRoot } from '#tests/helpers/test_data_dir'
-import { markChapterForRepair, pendingChapterRepairs } from '#utils/chapter-repair'
+import {
+  ChapterSourceError,
+  ChapterUnavailableError,
+  markChapterForRepair,
+  pendingChapterRepairs,
+} from '#utils/chapter-repair'
 import { get_config, replace_config } from '#utils/index'
 
 test('all three tasks download new chapters and repair marked ones while skipping completed chapters', async ({
@@ -21,14 +26,21 @@ test('all three tasks download new chapters and repair marked ones while skippin
   const downloadPath = path.join(root, 'download')
   const compressPath = path.join(root, 'compress')
   const downloaded: string[] = []
+  const unavailableRequests: string[] = []
   const omegaTitle = 'Omega Repair'
   const toomicsTitle = 'Toomics Repair'
   const gentlemanTitle = 'Gentleman Repair'
   const completed = 'Chapter 0'
   const marked = 'Chapter 1'
   const ordinary = 'Chapter 2'
+  const unavailable = 'Chapter 3'
+  const missing = 'Chapter 4'
+  const small = 'Chapter 5'
+  const newBroken = 'Chapter 6'
   const gentlemanOldName = 'GentlemanRepair1話'
   const gentlemanOnlineName = 'Gentleman Repair 1話'
+  let sourceFailure = ''
+  const onlineNames = (repair: string) => [completed, repair, ordinary, ...(sourceFailure ? [sourceFailure] : [])]
 
   const restoreBrowser = gentlemanBrowser.browser
   const omegaInit = mock.method(omegascansBrowser, 'ensureBrowser', async () => null)
@@ -37,7 +49,7 @@ test('all three tasks download new chapters and repair marked ones while skippin
   const toomicsFetch = mock.method(ToomicsMetaFetcher.prototype, 'fetchMeta', async () => ({
     mangaName: toomicsTitle,
     meta: { title: toomicsTitle, finished: false },
-    chapters: [completed, marked, ordinary].map((name, index) => ({
+    chapters: onlineNames(marked).map((name, index) => ({
       name,
       url: `https://example.test/${index}`,
     })),
@@ -46,6 +58,18 @@ test('all three tasks download new chapters and repair marked ones while skippin
     ToomicsChapterDownloader.prototype,
     'downloadChapter',
     async (chapter: ChapterInfo) => {
+      if (chapter.chapterName === unavailable) {
+        unavailableRequests.push(toomicsTitle)
+        throw new ChapterUnavailableError(chapter.url, 404)
+      }
+      if (chapter.chapterName === small) {
+        unavailableRequests.push(`${toomicsTitle}:small`)
+        throw new Error('page is too small')
+      }
+      if (chapter.chapterName === newBroken) {
+        unavailableRequests.push(`${toomicsTitle}:new`)
+        throw new ChapterSourceError('原图加载失败')
+      }
       downloaded.push(`Toomics:${chapter.chapterName}`)
       return 2
     }
@@ -69,6 +93,7 @@ test('all three tasks download new chapters and repair marked ones while skippin
       fs.mkdirSync(target, { recursive: true })
       fs.writeFileSync(path.join(target, 'old.jpg'), 'incomplete')
       markChapterForRepair(target, 2)
+      markChapterForRepair(path.join(downloadPath, title, missing))
       const finished = path.join(downloadPath, title, completed)
       fs.mkdirSync(finished)
       fs.writeFileSync(path.join(finished, '00000.jpg'), 'already downloaded')
@@ -76,15 +101,28 @@ test('all three tasks download new chapters and repair marked ones while skippin
 
     const omega = new OmegaScans({ website: 'omegascans', id: 1, name: omegaTitle })
     omega.get_meta = async () => {
-      omega.meta = { chapters: [completed, marked, ordinary].map((name) => ({ name, price: 0 })) }
+      omega.meta = { chapters: onlineNames(marked).map((name) => ({ name, price: 0 })) }
     }
     omega.download_chapter = async (chapter) => {
+      if (chapter.name === unavailable) {
+        unavailableRequests.push(omegaTitle)
+        throw new ChapterUnavailableError('https://example.test/omega', 410)
+      }
+      if (chapter.name === small) {
+        unavailableRequests.push(`${omegaTitle}:small`)
+        throw new Error('page is too small')
+      }
+      if (chapter.name === newBroken) {
+        unavailableRequests.push(`${omegaTitle}:new`)
+        throw new ChapterSourceError('原图加载失败')
+      }
       downloaded.push(`OmegaScans:${chapter.name}`)
       return true
     }
     await omega.start()
 
-    await new Toomics({ website: 'toomics', id: 2, name: toomicsTitle }).start()
+    const runToomics = () => new Toomics({ website: 'toomics', id: 2, name: toomicsTitle }).start()
+    await runToomics()
 
     const gentleman = new Gentleman({
       website: 'gentleman',
@@ -95,7 +133,7 @@ test('all three tasks download new chapters and repair marked ones while skippin
     gentlemanBrowser.browser = { connected: true } as any
     ;(gentleman as any).ensureKoreanMangaAccess = async () => {}
     gentleman.get_chapters = async () => {
-      const chapters = [completed, gentlemanOnlineName, ordinary].map((name) => ({
+      const chapters = onlineNames(gentlemanOnlineName).map((name) => ({
         name,
         url: 'https://example.test',
         images: [],
@@ -107,6 +145,18 @@ test('all three tasks download new chapters and repair marked ones while skippin
       chapter: { name: string },
       folder?: string
     ) => {
+      if (chapter.name === unavailable) {
+        unavailableRequests.push(gentlemanTitle)
+        throw new ChapterUnavailableError('https://example.test/gentleman', 404)
+      }
+      if (chapter.name === small) {
+        unavailableRequests.push(`${gentlemanTitle}:small`)
+        throw new Error('page is too small')
+      }
+      if (chapter.name === newBroken) {
+        unavailableRequests.push(`${gentlemanTitle}:new`)
+        throw new ChapterSourceError('原图加载失败')
+      }
       downloaded.push(`Gentleman:${chapter.name}${folder ? `:${folder}` : ''}`)
     }
     await gentleman.start()
@@ -119,7 +169,32 @@ test('all three tasks download new chapters and repair marked ones while skippin
       `Gentleman:${ordinary}`,
       `Gentleman:${gentlemanOnlineName}:${gentlemanOldName}`,
     ])
-    assert.deepEqual([...pendingChapterRepairs(path.join(downloadPath, toomicsTitle))], [marked])
+    const tasks = [
+      { title: omegaTitle, original: marked, run: () => omega.start() },
+      { title: toomicsTitle, original: marked, run: runToomics },
+      { title: gentlemanTitle, original: gentlemanOldName, run: () => gentleman.start() },
+    ]
+    for (const failure of [unavailable, small]) {
+      sourceFailure = failure
+      for (const { title, run } of tasks) {
+        markChapterForRepair(path.join(downloadPath, title, failure), 2, undefined, { checkImageSize: true })
+        await assert.rejects(run, /跳过打包/)
+      }
+    }
+    sourceFailure = newBroken
+    for (const { run } of tasks) await assert.rejects(run, /跳过打包/)
+    for (const { title, original, run } of tasks) {
+      const manga = path.join(downloadPath, title)
+      assert.sameMembers([...pendingChapterRepairs(manga)], [original, unavailable, missing, small, newBroken])
+      assert.deepEqual([...pendingChapterRepairs(manga, 'ready')], [original])
+      await run()
+    }
+
+    assert.sameMembers(unavailableRequests, [
+      omegaTitle, `${omegaTitle}:small`, toomicsTitle, `${toomicsTitle}:small`,
+      gentlemanTitle, `${gentlemanTitle}:small`,
+      `${omegaTitle}:new`, `${toomicsTitle}:new`, `${gentlemanTitle}:new`,
+    ])
   } finally {
     gentlemanBrowser.browser = restoreBrowser
     omegaInit.mock.restore()
