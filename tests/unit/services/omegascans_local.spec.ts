@@ -116,6 +116,93 @@ test.group('OmegaScans local chapters', (group) => {
     assert.isFalse(browserInitialized)
   })
 
+  test('creates manga and chapter folders only when there are free chapters to save', async ({
+    assert,
+  }) => {
+    const name = 'Paid Manga'
+    const book = path.join(downloadPath, name)
+    const archiveBook = path.join(compressPath, name)
+    const catalog = path.join(getTestDataDir(), 'omegascans.json')
+    const subscriptions = path.join(getTestDataDir(), 'subscribe.json')
+    const fixtures = [catalog, subscriptions].map((file) => ({
+      file,
+      previous: fs.existsSync(file) ? fs.readFileSync(file) : undefined,
+    }))
+    set_config({
+      omegascans: {
+        ...originalConfig,
+        downloadPath,
+        compressPath,
+        autoCompress: true,
+        e2eFastMode: true,
+        downloadChapterLimit: 0,
+      },
+    })
+    const requests: string[] = []
+    let firstPrice = 2
+    const ensureBrowser = mock.method(omegascansBrowser, 'ensureBrowser', async () => null)
+    const saveCookie = mock.method(omegascansBrowser, 'save_cookie', async () => {})
+    const newPage = mock.method(omegascansBrowser, 'new_page', async () => {
+      let closed = false
+      let currentUrl = ''
+      return {
+        isClosed: () => closed,
+        async goto(url: string) {
+          requests.push(url)
+          currentUrl = url
+        },
+        async content() {
+          if (currentUrl.includes('/chapter/query')) {
+            return JSON.stringify({
+              data: [
+                { id: 1, chapter_name: 'Chapter 1', chapter_slug: 'chapter-1', price: firstPrice },
+                { id: 2, chapter_name: 'Chapter 2', chapter_slug: 'chapter-2', price: 2 },
+              ],
+            })
+          }
+          if (currentUrl.endsWith('/chapter-1')) {
+            return '<img src="https://images.example.test/uploads/first.jpg">'
+          }
+          return ''
+        },
+        async close() {
+          closed = true
+        },
+      }
+    })
+    const subscription = { website: 'omegascans', id: 1, name, chapterCount: 2 }
+    const task = () => new OmegaScans(subscription)
+    try {
+      fs.writeFileSync(catalog, JSON.stringify([{ id: 1, title: name, series_slug: 'paid-manga' }]))
+      fs.writeFileSync(subscriptions, JSON.stringify([subscription]))
+      await task().start()
+      assert.lengthOf(requests, 2)
+      assert.isFalse(fs.existsSync(book))
+      assert.isFalse(fs.existsSync(archiveBook))
+      assert.deepEqual(JSON.parse(fs.readFileSync(subscriptions, 'utf-8')), [subscription])
+
+      firstPrice = 0
+      const download = task()
+      download.download_image = async (_url, file) => {
+        fs.writeFileSync(file, Buffer.alloc(300))
+      }
+      await download.start()
+      assert.isTrue(fs.existsSync(path.join(book, 'Chapter 1', '00000.jpg')))
+      assert.isTrue(fs.existsSync(path.join(archiveBook, 'Chapter 1.zip')))
+      assert.isFalse(fs.existsSync(path.join(book, 'Chapter 2')))
+      assert.isFalse(fs.existsSync(path.join(book, 'Chapter 2.downloading')))
+      assert.isFalse(requests.some((url) => url.endsWith('/chapter-2')))
+    } finally {
+      newPage.mock.restore()
+      saveCookie.mock.restore()
+      ensureBrowser.mock.restore()
+      for (const { file, previous } of fixtures) {
+        if (previous) fs.writeFileSync(file, previous)
+        else fs.rmSync(file, { force: true })
+      }
+    }
+  })
+
   test('resumes a failed chapter from cached images and only publishes complete chapters', async ({
     assert,
   }) => {

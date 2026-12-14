@@ -82,18 +82,10 @@ export default class OmegaScans {
   }
 
   async start() {
-    // if (fs.existsSync(`${this.downloadPath}/${this.name}`)) {
-    //   return
-    // }
     const repairs = pendingChapterRepairs(this.mangaFolder)
     const hasRepairs = repairs.size > 0
     if (!hasRepairs && this.chapterCount <= 0) return
     if (!(await this.check_update())) return
-    // 创建元数据文件夹
-    if (!fs.existsSync(this.metaFolder))
-      await fs.promises.mkdir(this.metaFolder, { recursive: true })
-    if (!fs.existsSync(this.mangaFolder))
-      await fs.promises.mkdir(this.mangaFolder, { recursive: true })
     end_app() // 结束应用
 
     await omegascansBrowser.ensureBrowser()
@@ -114,14 +106,15 @@ export default class OmegaScans {
     const pendingChapters = [...newChapters, ...repairChapters]
     if (hasRepairs && repairChapters.length === 0) {
       write_log(`[omegascans] ${this.name} 未找到可下载的待修复章节，保留修复标记`)
-      if (newChapters.length === 0) return
     }
     const paidCount = chaptersToDownload.length - validChapters.length
     write_log(
       `[subscribe]${this.name} 章节共 ${chaptersToDownload.length}，付费跳过 ${paidCount}，待下载 ${newChapters.length}，待修复 ${repairChapters.length}`
     )
     this.onProgress?.setTotal(pendingChapters.length)
+    if (pendingChapters.length === 0) return
 
+    await this.save_meta()
     // 只为本次真正需要下载的章节补封面，避免遍历历史章节并逐个发起网络请求。
     await this.download_chapter_covers(pendingChapters)
 
@@ -305,8 +298,6 @@ export default class OmegaScans {
       fs.mkdirSync(downloadingFolder, { recursive: true })
       fs.writeFileSync(manifestPath, manifest)
     }
-    fs.mkdirSync(imageFolder, { recursive: true })
-
     for (let i = 0; i < imageUrls.length; i++) {
       const imageUrl = imageUrls[i]
       const imageName = `${i.toString().padStart(5, '0')}.jpg`
@@ -321,6 +312,7 @@ export default class OmegaScans {
         for (let attempt = 1; attempt <= 3; attempt++) {
           try {
             await this.download_image(imageUrl, temporaryImagePath)
+            fs.mkdirSync(imageFolder, { recursive: true })
             fs.renameSync(temporaryImagePath, imagePath)
             break
           } catch (error) {
@@ -459,10 +451,13 @@ export default class OmegaScans {
 
     meta.chapters = chapters
     this.meta = meta
+  }
 
+  private async save_meta() {
+    const { meta } = this
     const metaJsonPath = path.join(this.metaFolder, 'meta.json')
     const existingMeta = fs.existsSync(metaJsonPath) ? read_json(metaJsonPath) : null
-    const storedChapters = preserveChapterImageCounts(chapters, existingMeta?.chapters, 'id')
+    const storedChapters = preserveChapterImageCounts(meta.chapters, existingMeta?.chapters, 'id')
     if (
       !existingMeta ||
       !existingMeta.chapters ||
@@ -471,7 +466,7 @@ export default class OmegaScans {
       writeMangaMetadata(metaJsonPath, { ...meta, chapters: storedChapters })
     }
 
-    // 下载封面和章节封面
+    // 下载漫画封面
     const coverPath = path.join(this.metaFolder, 'cover.jpg')
     if (!fs.existsSync(coverPath)) {
       if (!meta.cover) {
