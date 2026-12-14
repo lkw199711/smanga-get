@@ -49,7 +49,7 @@ export function writeChapterImageCount<T extends ChapterMetadata>(
   chapter: T,
   key: ChapterKey,
   imageCount: number,
-  initialMetadata?: { title: string; website: string }
+  initialMetadata?: { title: string; website: string; id?: number | string; url?: string }
 ): void {
   const identity = chapter[key]
   if (identity == null || identity === '') throw new Error(`章节缺少 ${key}: ${chapter.name}`)

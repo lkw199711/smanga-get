@@ -263,7 +263,7 @@ export class AntiBotScheduler implements TaskScheduler {
 
   private isToomicsTask(task: taskType): boolean {
     const w = task.website || ''
-    if (w === 'toomics-image-audit') return false
+    if (w === 'toomics-image-audit' || w === 'toomics-repair-download') return false
     return w === 'toomics' || w.startsWith('toomics-')
   }
 

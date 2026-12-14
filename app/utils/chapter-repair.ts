@@ -268,6 +268,11 @@ export function chapterRepairChecksImageSize(chapterPath: string): boolean {
   return getRepairMark(chapterPath)?.checkImageSize === true
 }
 
+export function chapterRepairBlockReason(chapterPath: string): string | undefined {
+  const mark = getRepairMark(chapterPath)
+  return mark?.blocked?.reason ?? (mark?.retryAfter !== undefined ? '旧版延期记录' : undefined)
+}
+
 export function chapterRepairArchives(chapterPath: string): RepairArchive[] {
   return getRepairMark(chapterPath)?.archives ?? []
 }

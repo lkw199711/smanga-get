@@ -272,7 +272,7 @@ test.group('OmegaScans local chapters', (group) => {
       assert.isTrue(fs.existsSync(temporaryPath))
       assert.equal(fs.readFileSync(path.join(chapterPath, 'old.jpg'), 'utf-8'), 'previous original')
       assert.isTrue(hasChapterRepair(chapterPath))
-      assert.isTrue(await service.check_update())
+      assert.isFalse(await service.check_update())
       await service.compress_manga()
       assert.deepEqual(fs.readdirSync(mangaCompressFolder), ['.smanga'])
 
@@ -420,7 +420,7 @@ test.group('OmegaScans local chapters', (group) => {
     assert.equal(firstAudit.incomplete, 0)
     assert.equal(firstAudit.marked, 1)
 
-    const service = new OmegaScans({ website: 'omegascans', id: 1, name: mangaName, chapterCount: 1 })
+    const service = new OmegaScans({ website: 'omegascans', id: 1, name: mangaName, chapterCount: 1, repairOnly: true })
     service.get_meta = async () => {
       service.meta = { slug: 'test-manga', title: mangaName, chapters: [chapter] }
     }
@@ -452,6 +452,7 @@ test.group('OmegaScans local chapters', (group) => {
       assert.deepEqual([...pendingChapterRepairs(mangaFolder, 'ready')], [])
       assert.equal((await audit()).marked, 0)
       assert.isTrue(messages.some((message) => message.includes('已有待修复标记')))
+      assert.isTrue(messages.some((message) => message.includes('已停止自动重试') && message.includes('低于 250 字节')))
       await service.start()
       assert.deepEqual(requests, ['first.jpg', 'second.jpg', 'second.jpg', 'second.jpg'])
 
@@ -475,16 +476,15 @@ test.group('OmegaScans local chapters', (group) => {
     }
   })
 
-  test('an empty legacy ZIP is retained until a completed manga can repair its original filename', async ({
-    assert,
-  }) => {
+  test('an empty ZIP can be repaired for Completed and Dropped manga').with(['Completed', 'Dropped']).run(async ({ assert }, status) => {
     const missingDownloadPath = path.join(root, 'missing-download')
     const book = path.join(missingDownloadPath, mangaName)
     const chapter = { id: 1, name: 'Chapter 195', sourceName: 'Chapter 19.5', slug: 'chapter-19-5', price: 0 }
     const chapterPath = path.join(book, chapter.sourceName)
     const archive = path.join(mangaCompressFolder, `${chapter.sourceName}.ZIP`)
     const zipSource = path.join(root, 'zip-source')
-    const metadata = { status: 'Completed', chapters: [chapter] }
+    const metadata = { status, chapters: [chapter] }
+    const unrelatedChapter = { id: 3, name: 'Chapter 20', sourceName: 'Chapter 20', slug: 'chapter-20', price: 0 }
     fs.mkdirSync(zipSource)
     fs.mkdirSync(path.join(mangaCompressFolder, '.smanga'))
     fs.writeFileSync(
@@ -498,7 +498,7 @@ test.group('OmegaScans local chapters', (group) => {
         ...originalConfig,
         downloadPath: missingDownloadPath,
         compressPath,
-        autoCompress: false,
+        autoCompress: status === 'Dropped',
         e2eFastMode: true,
       },
     })
@@ -518,9 +518,11 @@ test.group('OmegaScans local chapters', (group) => {
     assert.isFalse(fs.existsSync(chapterPath))
     assert.isTrue(hasChapterRepair(chapterPath))
 
-    const metaFolder = path.join(book, '.smanga')
-    fs.mkdirSync(metaFolder)
-    fs.writeFileSync(path.join(metaFolder, 'meta.json'), JSON.stringify(metadata))
+    if (status === 'Completed') {
+      const metaFolder = path.join(book, '.smanga')
+      fs.mkdirSync(metaFolder)
+      fs.writeFileSync(path.join(metaFolder, 'meta.json'), JSON.stringify(metadata))
+    }
     const now = new Date()
     const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()]
       .map((value) => String(value).padStart(2, '0'))
@@ -540,13 +542,10 @@ test.group('OmegaScans local chapters', (group) => {
     try {
       fs.mkdirSync(path.dirname(snapshot), { recursive: true })
       fs.writeFileSync(snapshot, JSON.stringify({
-        data: [{
-          id: 1,
-          title: mangaName,
-          status: 'Completed',
-          series_slug: 'test-manga',
-          meta: { chapters_count: 1 },
-        }],
+        data: [
+          { id: 1, title: mangaName, status, series_slug: 'test-manga', meta: { chapters_count: 1 } },
+          { id: 2, title: 'Dropped without a repair', status: 'Dropped', meta: { chapters_count: 1 } },
+        ],
       }))
       await new OmegaScansUpdate({}).start()
     } finally {
@@ -556,14 +555,27 @@ test.group('OmegaScans local chapters', (group) => {
         else fs.rmSync(file, { force: true })
       }
     }
-    assert.lengthOf(queued, 1)
+    assert.lengthOf(queued, 0)
 
-    const service = new OmegaScans(queued[0])
+    const service = new OmegaScans({
+      website: 'omegascans',
+      id: 1,
+      name: mangaName,
+      status,
+      chapterCount: 1,
+      repairOnly: true,
+    })
+    const compress = mock.method(service, 'compress_manga', async () => {})
     service.get_meta = async () => {
       service.meta = {
         slug: 'test-manga',
         title: mangaName,
-        chapters: [chapter, { id: 2, name: 'Chapter 195', sourceName: 'Chapter 195', price: 2 }],
+        status,
+        chapters: [
+          chapter,
+          { id: 2, name: 'Chapter 195', sourceName: 'Chapter 195', price: 2 },
+          ...(status === 'Dropped' ? [unrelatedChapter] : []),
+        ],
       }
     }
     service.page_open = async () => {
@@ -620,11 +632,14 @@ test.group('OmegaScans local chapters', (group) => {
       assert.deepEqual(requests, ['first.jpg', 'second.jpg', 'second.jpg', 'second.jpg', 'second.jpg'])
       assert.isFalse(hasChapterRepair(chapterPath))
       assert.isFalse(fs.existsSync(path.join(book, chapter.name)))
+      assert.isFalse(fs.existsSync(path.join(book, unrelatedChapter.name)))
+      assert.equal(compress.mock.callCount(), 0)
       assert.isFalse(await service.check_update())
     } finally {
       newPage.mock.restore()
       ensureBrowser.mock.restore()
       saveCookie.mock.restore()
+      compress.mock.restore()
     }
   })
 })

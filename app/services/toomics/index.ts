@@ -123,7 +123,7 @@ export default class Toomics {
     this.compressPath = config?.compressPath || ''
     this.config = config
     this.mangaId = Number(params.id)
-    this.mangaName = make_can_be_floder(params.name)
+    this.mangaName = params.repairOnly ? params.name : make_can_be_floder(params.name)
     this.mangaPath = path.join(this.downloadPath, this.mangaName)
     this.mangaCompressPath = path.join(this.compressPath, this.mangaName)
     this.metaFolder = path.join(this.mangaPath, '.smanga')
@@ -171,12 +171,14 @@ export default class Toomics {
    */
   async start() {
     // 前置检查：是否有新章节需要下载
-    if (!this.check_update()) return
+    const repairOnly = this.params.repairOnly === true
+    if (repairOnly ? pendingChapterRepairs(this.mangaPath, 'ready').size === 0 : !this.check_update()) return
     const initialRepairs = pendingChapterRepairs(this.mangaPath)
     console.log(`${this.mangaName} 正在分析`)
 
     // 跳过已完整下载的漫画
     if (
+      !repairOnly &&
       this.jumpExist &&
       fs.existsSync(this.mangaPath) &&
       !hasPendingToomicsChapters(this.mangaPath, this.mangaCompressPath)
@@ -186,7 +188,7 @@ export default class Toomics {
     }
 
     // 跳过配置中指定的漫画
-    if (this.config?.jumpMangas && this.config.jumpMangas.includes(this.mangaName)) {
+    if (!repairOnly && this.config?.jumpMangas?.includes(this.mangaName)) {
       write_log(`[toomics] ${this.mangaName} 在跳过列表中，跳过`)
       return
     }
@@ -216,8 +218,10 @@ export default class Toomics {
     })
     const { meta, chapters, mangaName } = await metaFetcher.fetchMeta()
     if (chapters.length === 0) {
-      for (const repair of pendingChapterRepairs(this.mangaPath, 'ready')) {
-        blockChapterRepair(path.join(this.mangaPath, repair), '线上章节列表为空')
+      if (repairOnly) {
+        for (const repair of pendingChapterRepairs(this.mangaPath, 'ready')) {
+          blockChapterRepair(path.join(this.mangaPath, repair), '线上章节列表为空')
+        }
       }
       throw new TaskSkipError(`${mangaName} 线上章节列表为空，结束本次任务`)
     }
@@ -239,7 +243,7 @@ export default class Toomics {
 
     // Step 4: 构建章节下载列表（标记已下载的章节）
     const repairs = pendingChapterRepairs(this.mangaPath)
-    const readyRepairs = repairs.size > 0 ? pendingChapterRepairs(this.mangaPath, 'ready') : repairs
+    const readyRepairs = repairOnly ? pendingChapterRepairs(this.mangaPath, 'ready') : new Set<string>()
     const hasRepairs = initialRepairs.size > 0 || repairs.size > 0
     const chapterList = this.buildChapterList(repairs)
 
@@ -252,12 +256,14 @@ export default class Toomics {
     for (const repair of readyRepairs) {
       if (!matched.has(repair)) blockChapterRepair(path.join(this.mangaPath, repair), '线上章节列表未找到')
     }
-    const newChapters = this.limitChaptersToDownload(pendingChapters.filter((c) => !c.needsRepair))
+    const newChapters = repairOnly
+      ? []
+      : this.limitChaptersToDownload(pendingChapters.filter((c) => !c.needsRepair))
     const chaptersToDownload = [...newChapters, ...repairChapters]
     const chaptersToNotDownload = hasRepairs ? [] : chapterList.filter((c) => c.doNotDownload)
-    if (hasRepairs && repairChapters.length === 0) {
+    if (repairOnly && repairChapters.length === 0) {
       write_log(`[toomics] ${this.mangaName} 未找到待修复章节，保留修复标记`)
-      if (newChapters.length === 0) return
+      return
     }
 
     // 先建立 manga_result，获取 mangaResultId 供逐章入库使用
@@ -312,7 +318,7 @@ export default class Toomics {
     }
 
     // Step 5: 可选压缩归档（下载完成后立即执行，不等待任何延时）
-    if (this.config?.autoCompress) {
+    if (this.config?.autoCompress && !repairOnly) {
       write_log(`[toomics] ${this.mangaName} 正在压缩`)
       await this.compress_manga()
     }
@@ -327,7 +333,7 @@ export default class Toomics {
     console.log(`${this.mangaName} 订阅完毕`)
 
     // Step 6: 完结漫画自动移除订阅
-    if (!hasRepairs && this.meta?.finished && chaptersToDownload.length === pendingChapters.length) {
+    if (!repairOnly && !hasRepairs && this.meta?.finished && chaptersToDownload.length === pendingChapters.length) {
       subscribe_remove({ website: this.params.website, id: this.mangaId })
       write_log(`[subscribe] ${this.mangaName} 已移除订阅链接`)
     }

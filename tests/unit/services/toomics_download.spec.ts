@@ -114,7 +114,7 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     assert.equal(audit.marked, 1)
     assert.equal(audit.incomplete, 0)
     assert.deepEqual(fs.readFileSync(archive), oldZip)
-    assert.isTrue(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
+    assert.isFalse(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
     await assert.rejects(async () => {
       await newDownloader().downloadChapter(chapter, saveImageCount)
     }, /第 2 页 响应不是图片/)
@@ -125,7 +125,7 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     assert.isTrue(hasChapterRepair(chapter.downloadPath))
     assert.deepEqual(fs.readFileSync(archive), oldZip)
     assert.deepEqual(fs.readdirSync(path.join(cacheFolder, 'images')), ['00000.jpg'])
-    assert.isTrue(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
+    assert.isFalse(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
     assert.isTrue(toomicsChapterExists(mangaFolder, compressFolder, chapter.chapterName))
 
     listTruncated = true

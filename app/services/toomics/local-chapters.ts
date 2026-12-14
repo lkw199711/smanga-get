@@ -24,7 +24,6 @@ export function toomicsChapterExists(
 }
 
 export function hasPendingToomicsChapters(mangaFolder: string, compressFolder: string): boolean {
-  if (pendingChapterRepairs(mangaFolder, 'ready').size > 0) return true
   if (!fs.existsSync(mangaFolder)) return false
   return fs.readdirSync(mangaFolder, { withFileTypes: true }).some((entry) => {
     if (
@@ -61,8 +60,8 @@ export function hasToomicsChapterUpdate(
       }
     }
   }
-  for (const blocked of pendingChapterRepairs(mangaFolder, 'blocked')) {
-    if (findChapterRepairName(completed, blocked) === undefined) completed.add(blocked)
+  for (const marked of pendingChapterRepairs(mangaFolder)) {
+    if (findChapterRepairName(completed, marked) === undefined) completed.add(marked)
   }
   return completed.size + 0.9 < chapterCount
 }

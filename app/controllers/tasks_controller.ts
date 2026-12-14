@@ -6,6 +6,7 @@ import { write_log } from '#utils/index'
 import { repair_meta_queue, scan_broken_meta, clean_legacy_meta_dirs } from '../../start/init.js'
 import { normalizeImportedTasks } from '#api/task_import'
 import { imageAuditTasks, isImageAuditTask } from '#services/image-audit'
+import { chapterRepairDownloadTasks, isChapterRepairDownloadTask } from '#services/chapter-repair-download'
 
 function addSubscribeTasks(website: string) {
     const subscribes = subscribe_read()
@@ -95,11 +96,13 @@ export default class TasksController {
     trigger({ request }: HttpContext) {
         const { type } = request.all()
 
-        if (isImageAuditTask(type)) {
-            const { name } = imageAuditTasks[type]
+        const utilityTask = isImageAuditTask(type) ? imageAuditTasks[type]
+            : isChapterRepairDownloadTask(type) ? chapterRepairDownloadTasks[type] : undefined
+        if (utilityTask) {
+            const { name } = utilityTask
             const running = mangaTask.getRunning()
             const alreadyQueued = mangaTask.get().some((task) => task.website === type) ||
-                (running?.status === 'running' && running.task.website === type)
+                ((running?.status === 'running' || running?.status === 'paused') && running.task.website === type)
             if (alreadyQueued) return { code: 200, message: `${name}已在队列中`, count: 0 }
 
             mangaTask.add({ website: type, id: 0, name, manual: true })

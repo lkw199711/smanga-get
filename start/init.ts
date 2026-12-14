@@ -15,7 +15,6 @@ import MangaResult from '#models/manga_result'
 import ToomicsAll from '#services/toomics-all'
 import ToomicsDayUpdate from '#services/toomics-update'
 import { hasToomicsChapterUpdate, resolveToomicsSite } from '#services/toomics/local-chapters'
-import { pendingChapterRepairs } from '#utils/chapter-repair'
 let subsribeCron: any = { stop: () => { } }
 let toomicsScAllCoversCron: any = { stop: () => { } }
 let toomicsTcAllCoversCron: any = { stop: () => { } }
@@ -324,13 +323,6 @@ async function shouldSkipSubscription(item: subsribeType): Promise<boolean> {
 
   const config = get_config()
   const siteConfig = config?.[item.website]
-  const downloadConfig = item.website === 'toomics' || item.website.startsWith('toomics-')
-    ? config?.[resolveToomicsSite(item.url, item.langTag, item.website)]
-    : siteConfig
-  if (downloadConfig?.downloadPath && item.name &&
-      pendingChapterRepairs(path.join(downloadConfig.downloadPath, make_can_be_floder(item.name)), 'ready').size > 0) {
-    return false
-  }
   const skipDays = Number(siteConfig?.skipDays || 0)
   if (skipDays <= 0) return false
 

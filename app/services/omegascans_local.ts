@@ -47,8 +47,8 @@ export function countLocalChapters(mangaFolder: string, mangaCompressFolder: str
 
 export function countHandledOmegaChapters(mangaFolder: string, mangaCompressFolder: string): number {
   const chapters = getLocalChapterNames(mangaFolder, mangaCompressFolder)
-  for (const blocked of pendingChapterRepairs(mangaFolder, 'blocked')) {
-    if (findChapterRepairName(chapters, blocked) === undefined) chapters.add(blocked)
+  for (const marked of pendingChapterRepairs(mangaFolder)) {
+    if (findChapterRepairName(chapters, marked) === undefined) chapters.add(marked)
   }
   return chapters.size
 }

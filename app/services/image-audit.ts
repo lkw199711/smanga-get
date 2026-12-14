@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { chapterDownloadSuffix, get_config, make_can_be_floder } from '#utils/index'
 import { appendImageAuditLog } from '#utils/image-audit-log'
 import {
+  chapterRepairBlockReason,
   hasChapterRepair,
   isRepairFileName,
   markChapterForRepair,
@@ -461,6 +462,8 @@ export async function auditChapterImages(
           if (created) summary.marked++
           category = 'mark'
           details.push(created ? '已标记待修复' : '已有待修复标记')
+          const blockedReason = !created && chapterRepairBlockReason(artifact.file)
+          if (blockedReason) details.push(`已停止自动重试，${blockedReason}`)
         }
         return
       }
@@ -563,6 +566,7 @@ export async function auditChapterImages(
       const chapters = target.chapters.sort()
       const observedMinimum = result.expected ?? result.actual + Number(hasMissingPages)
       let created = false
+      const blocked: string[] = []
       // 同一 ZIP 由多个下载章节组成时，最后一个章节负责发布，前面的章节先恢复原图。
       for (const [index, chapter] of chapters.entries()) {
         const chapterPath = path.join(mangaDirectory, chapter)
@@ -579,10 +583,14 @@ export async function auditChapterImages(
         )) {
           summary.marked++
           created = true
+        } else {
+          const reason = chapterRepairBlockReason(chapterPath)
+          if (reason) blocked.push(chapters.length === 1 ? reason : `${chapter} ${reason}`)
         }
         category = 'mark'
       }
       details.push(created ? '已保留 ZIP 并标记待修复' : '已保留 ZIP，已有待修复标记')
+      if (blocked.length) details.push(`已停止自动重试，${blocked.join('；')}`)
     } catch (error) {
       summary.errors++
       details.push(`无法检查或处理 (${error})`)

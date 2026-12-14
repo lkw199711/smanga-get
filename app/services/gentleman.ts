@@ -95,7 +95,7 @@ export default class Gentleman {
   private metaPath: string = '' // 元数据目录：mangaPath/.smanga（存放封面等）
   private organizeMetaPath: string = '' // 归档元数据目录：organizePath/mangaName/.smanga
   private mangaStatus: string = '' // 漫画状态，检测到「完結」时置为 'finished'
-  private params: any // 订阅参数（来自 subscribe 模块传入）
+  private params: subsribeType // 订阅或修复任务参数
 
   // ── 进度回调（可选，由任务调度层注入）────────────────────────
   private onProgress?: {
@@ -118,7 +118,7 @@ export default class Gentleman {
     this.downloadChapterLimit = Number(config?.downloadChapterLimit || 0)
     this.mangaId = params.id
     // 将漫画名清理为合法目录名（去除 HTML 标签、非法字符等）
-    this.mangaName = make_can_be_floder(params.name)
+    this.mangaName = params.repairOnly ? params.name : make_can_be_floder(params.name)
     // 将 URL 中的域名强制替换为当前可用域名（应对镜像站切换）
     this.mangaUrl = params.url?.replace(/https?:\/\/[^/]+/, this.domain) || ''
     // 初始化漫画下载目录，不存在则自动创建
@@ -161,11 +161,14 @@ export default class Gentleman {
   async start() {
     write_log(`[gentleman] ${this.mangaName} 正在分析`)
     const repairs = pendingChapterRepairs(this.mangaPath)
-    const readyRepairs = repairs.size > 0 ? pendingChapterRepairs(this.mangaPath, 'ready') : repairs
+    const repairOnly = this.params.repairOnly === true
+    const readyRepairs = repairOnly ? pendingChapterRepairs(this.mangaPath, 'ready') : new Set<string>()
+    if (repairOnly && readyRepairs.size === 0) return
+    const savedChapters = repairOnly && !this.mangaUrl ? this.params.repairChapters ?? [] : []
 
     // Step 1: 确保 Puppeteer 浏览器实例就绪
     await this.ensureBrowser()
-    if (!gentlemanBrowser.browser || !this.mangaUrl) return
+    if (!gentlemanBrowser.browser || (!this.mangaUrl && !savedChapters.length)) return
 
     // 当前 Gentleman 订阅均为韩漫。通常先用韩漫分类页验证 Cookie，避免匿名
     // 搜索返回空结果时被错误地当成“没有更新”。若上一部漫画没有下载章节，
@@ -177,7 +180,14 @@ export default class Gentleman {
     }
 
     // Step 2: 解析漫画所有章节链接（支持分页加载）
-    await this.get_chapters(repairs)
+    if (this.mangaUrl) await this.get_chapters(repairs)
+    else {
+      this.chapters = savedChapters.map((chapter) => ({
+        ...chapter,
+        url: chapter.url.replace(/https?:\/\/[^/]+/, this.domain),
+        images: [],
+      }))
+    }
 
     // ── 章节对比 ──
     write_log(`[gentleman] ${this.mangaName} 线上共解析到 ${this.chapters.length} 个章节`)
@@ -191,18 +201,22 @@ export default class Gentleman {
     })
     const matched = new Set(repairChapters.map((item) => this.repairName(item.name, readyRepairs)))
     for (const repair of readyRepairs) {
-      if (!matched.has(repair)) blockChapterRepair(path.join(this.mangaPath, repair), '线上章节列表未找到')
+      if (matched.has(repair)) continue
+      if (this.mangaUrl) blockChapterRepair(path.join(this.mangaPath, repair), '线上章节列表未找到')
+      else write_log(`[gentleman] ${this.mangaName} ${repair} 缺少章节链接，保留修复标记`)
     }
-    const newChapters = this.limitChaptersToDownload(
-      this.chapters.filter((item) => !isRepair(item) && !this.chapterExists(item.name))
-    )
+    const newChapters = repairOnly
+      ? []
+      : this.limitChaptersToDownload(
+          this.chapters.filter((item) => !isRepair(item) && !this.chapterExists(item.name))
+        )
     write_log(
       `[gentleman] ${this.mangaName} 待下载 ${newChapters.length} 个，待修复 ${repairChapters.length} 个`
     )
 
-    if (repairs.size > 0 && repairChapters.length === 0) {
+    if (repairOnly && repairChapters.length === 0) {
       write_log(`[gentleman] ${this.mangaName} 未找到待修复章节，保留修复标记`)
-      if (newChapters.length === 0) return
+      return
     }
     const chaptersToDownload = [...newChapters, ...repairChapters]
     this.onProgress?.setTotal(chaptersToDownload.length)
@@ -232,11 +246,11 @@ export default class Gentleman {
     recordGentlemanChapterDownloads(downloadedCount)
 
     // Step 5: 保存本地封面和元数据，供整理阶段一并复制
-    await this.organize_meta_1()
+    if (!repairOnly) await this.organize_meta_1()
     const metaFile = path.join(this.metaPath, 'meta.json')
 
     // Step 6: 先完成文件归档，再尝试更新独立的 SQLite 索引。
-    if (this.config.organize) {
+    if (this.config.organize && !repairOnly) {
       write_log(`[gentleman] ${this.mangaName} 正在整理已下载图片`)
       this.onProgress?.message(`正在整理: ${this.mangaName}`)
       await this.organize_files()
@@ -255,7 +269,7 @@ export default class Gentleman {
     write_log(`[gentleman] ${this.mangaName} 订阅完毕`)
 
     // Step 7: 若漫画已完结，从订阅列表中移除（避免重复拉取）
-    if (repairs.size === 0 && this.mangaStatus === 'finished') {
+    if (!repairOnly && repairs.size === 0 && this.mangaStatus === 'finished') {
       subscribe_remove({ website: this.website, id: this.mangaId, name: this.params.name })
       write_log(`[subscribe]${this.mangaName} 已移除订阅链接`)
     }
@@ -298,7 +312,7 @@ export default class Gentleman {
       { name: chapter.name, url: chapter.url, imageNum: chapter.imageNum },
       'name',
       imageCount,
-      { title: this.mangaName, website: this.website }
+      { title: this.mangaName, website: this.website, id: this.mangaId, url: this.mangaUrl || undefined }
     )
   }
 

@@ -14,6 +14,8 @@ type subsribeType = {
   nameMatch?: boolean
   moveEndSubscribe?: boolean
   manual?: boolean
+  repairOnly?: boolean
+  repairChapters?: { name: string; url: string; imageNum?: number }[]
 }
 
 type commandType = {

@@ -18,6 +18,11 @@ import SyncCloud from '#services/sync-cloud'
 import Toomics from '#services/toomics'
 import ToomicsAll from '#services/toomics-all'
 import { imageAuditTasks, ImageAuditTaskService, isImageAuditTask } from '#services/image-audit'
+import {
+  chapterRepairDownloadTasks,
+  ChapterRepairDownloadTaskService,
+  isChapterRepairDownloadTask,
+} from '#services/chapter-repair-download'
 import ToomicsDayUpdate from '#services/toomics-update'
 import ToZip from '#services/tozip'
 import { resetGentlemanAccessProbeDecision } from '#services/gentleman-auth'
@@ -149,6 +154,7 @@ type TaskRemoveOptions = {
 
 const noMangaIdWebsites = new Set([
   ...Object.keys(imageAuditTasks),
+  ...Object.keys(chapterRepairDownloadTasks),
   'toomics-covers-sc',
   'toomics-covers-tc',
   'omegascans-update',
@@ -642,10 +648,14 @@ class Task {
  */
 async function createTaskService(
   task: taskType,
-  reporter: ReturnType<Task['createChapterReporter']>
+  reporter: ReturnType<Task['createChapterReporter']>,
+  enqueueRepair: (candidate: taskType) => boolean
 ): Promise<TaskService | null> {
   if (isImageAuditTask(task.website)) {
     return new ImageAuditTaskService(imageAuditTasks[task.website].site, reporter)
+  }
+  if (isChapterRepairDownloadTask(task.website)) {
+    return new ChapterRepairDownloadTaskService(chapterRepairDownloadTasks[task.website].site, reporter, enqueueRepair)
   }
   switch (task.website) {
     case 'toomics':
@@ -693,10 +703,23 @@ export class MangaTask extends Task {
   private serviceFactory: TaskServiceFactory
   scheduler: TaskScheduler
 
-  constructor(tasks: taskType[], serviceFactory: TaskServiceFactory = createTaskService) {
+  constructor(tasks: taskType[], serviceFactory?: TaskServiceFactory) {
     super(tasks)
-    this.serviceFactory = serviceFactory
+    this.serviceFactory = serviceFactory ?? ((task, reporter) =>
+      createTaskService(task, reporter, (candidate) => this.enqueueChapterRepair(candidate)))
     this.scheduler = new AntiBotScheduler()
+  }
+
+  private enqueueChapterRepair(candidate: taskType): boolean {
+    const matches = (task: taskType) =>
+      task.repairOnly && task.website === candidate.website && task.name === candidate.name &&
+      task.langTag === candidate.langTag
+    if (this.tasks.some(matches) || (
+      this.runningTask && (this.runningTask.status === 'running' || this.runningTask.status === 'paused')
+      && matches(this.runningTask.task)
+    )) return false
+    this.add(candidate)
+    return true
   }
 
   async run() {
@@ -772,7 +795,9 @@ export class MangaTask extends Task {
         message: `${task.website} ${task.name || task.id} 正在准备`,
       })
 
-      const reporter = this.createChapterReporter(isImageAuditTask(task.website) ? '检测中' : undefined)
+      const stage = isImageAuditTask(task.website) ? '检测中'
+        : isChapterRepairDownloadTask(task.website) ? '扫描修复标记' : undefined
+      const reporter = this.createChapterReporter(stage)
       const taskService = await this.serviceFactory(task, reporter)
 
       if (!taskService) {
