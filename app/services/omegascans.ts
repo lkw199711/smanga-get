@@ -8,13 +8,18 @@ import {
   chapterDownloadSuffix,
 } from '#utils/index'
 import { betweenChapterDelay } from '#utils/human'
-import { findChapterRepairName, hasChapterRepair, pendingChapterRepairs, publishChapterDirectory } from '#utils/chapter-repair'
+import {
+  findChapterRepairName,
+  hasChapterRepair,
+  pendingChapterRepairs,
+} from '#utils/chapter-repair'
 import {
   preserveChapterImageCounts,
   writeChapterImageCount,
   writeMangaMetadata,
 } from '#utils/chapter-meta'
 import { zip_directory } from '#utils/zip'
+import { publishChapterWithArchives } from './chapter-archive-repair.js'
 import { get_config, make_can_be_floder } from '#utils/index'
 import { dataRoot } from '#utils/index'
 import fs from 'node:fs'
@@ -339,7 +344,13 @@ export default class OmegaScans {
     }
 
     if (this.chapter_exists(chapter)) return false
-    publishChapterDirectory(imageFolder, chapterFolder, imageUrls.length, () => saveImageCount?.(imageUrls.length))
+    await publishChapterWithArchives(
+      imageFolder,
+      chapterFolder,
+      imageUrls.length,
+      () => saveImageCount?.(imageUrls.length),
+      { archiveRoot: this.compressPath, numbered: true }
+    )
     chapter.imageCount = imageUrls.length
     try {
       fs.rmSync(downloadingFolder, { recursive: true, force: true })
@@ -555,6 +566,11 @@ export default class OmegaScans {
   async compress_manga() {
     // 复制元数据
     copy_folder(this.metaFolder, path.join(this.mangaCompressPath, '.smanga'))
+    const archived = new Set(
+      fs.readdirSync(this.mangaCompressPath, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && /\.zip$/i.test(entry.name))
+        .map((entry) => entry.name.slice(0, -4))
+    )
     const chapters = fs.readdirSync(this.mangaPath)
     const repairs = pendingChapterRepairs(this.mangaPath)
     const failedChapters = get_failed_chapters() || []
@@ -577,7 +593,7 @@ export default class OmegaScans {
           continue
         }
         const compressChapterName = path.join(this.mangaCompressPath, chapter + '.zip')
-        if (fs.existsSync(compressChapterName)) continue
+        if (archived.has(chapter) || fs.existsSync(compressChapterName)) continue
         await zip_directory(fullPath, compressChapterName)
       }
     }

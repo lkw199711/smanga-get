@@ -13,8 +13,12 @@ import {
 } from '../utils/manga-image-names.mjs'
 import { read_json, write_log } from '#utils/index'
 import { writeMangaMetadata } from '#utils/chapter-meta'
-import { pendingChapterRepairs } from '#utils/chapter-repair'
-import { isGentlemanNamedCover, readGentlemanArchivePages } from '#utils/gentleman-archive-pages'
+import { pendingChapterRepairs, type RepairArchive } from '#utils/chapter-repair'
+import {
+  isGentlemanNamedCover,
+  readGentlemanArchivePages,
+  readGentlemanArchivePageSources,
+} from '#utils/gentleman-archive-pages'
 
 export { isGentlemanNamedCover } from '#utils/gentleman-archive-pages'
 
@@ -30,7 +34,7 @@ function compareNames(left: string, right: string): number {
   return left.localeCompare(right, 'en', { numeric: true }) || left.localeCompare(right, 'en')
 }
 
-function readSource(directory: string, isRoot: boolean) {
+function readSource(directory: string, isRoot: boolean, name = path.basename(directory)) {
   const imageFiles = fs
     .readdirSync(directory, { withFileTypes: true })
     .filter((entry) => entry.isFile() && isImageFile(entry.name))
@@ -42,7 +46,7 @@ function readSource(directory: string, isRoot: boolean) {
   )
   const chapterMatch = isRoot
     ? null
-    : path.basename(directory).match(/(\d+)(?:\s*[-~～—至到]\s*(\d+))?\s*[話话章]/)
+    : name.match(/(\d+)(?:\s*[-~～—至到]\s*(\d+))?\s*[話话章]/)
   const singleChapter = chapterMatch && !chapterMatch[2] ? chapterMatch[1] : null
   const encodedSource = {
     directory,
@@ -272,7 +276,26 @@ export function getGentlemanArchiveFiles(mangaDir: string, verifiedSources: Set<
   return expected
 }
 
-function readMetadata(file: string) {
+export function projectGentlemanRepairPages(staged: string, chapterPath: string, archive: RepairArchive) {
+  const projection = archive.projection!
+  const chapter = path.basename(chapterPath)
+  if (projection.sources) {
+    const mangaDirectory = path.dirname(chapterPath)
+    return new Map(projection.sources.map((source) => [
+      source.page,
+      path.join(source.chapter === chapter ? staged : path.join(mangaDirectory, source.chapter), source.file),
+    ]))
+  }
+
+  // 旧归档没有逐页映射，只能重建话号可直接对应的章节。
+  const source = readSource(staged, false, chapter)
+  if (source.format.prefixDigits > 0) return new Map<string, string>()
+  const name = archive.name.slice(0, -4)
+  const files = projectVerifiedPages([source], new Set([staged]), new Map())
+  return files.get(name) ?? new Map<string, string>()
+}
+
+export function readGentlemanMetadata(file: string) {
   try {
     return fs.existsSync(file) ? read_json(file) : null
   } catch (error) {
@@ -309,7 +332,7 @@ function getVerifiedSources(mangaDir: string, sources: ArchiveSource[], chapters
 
 export async function organizeGentlemanImages(mangaDir: string, outputDir: string) {
   const sourceMeta = path.join(mangaDir, '.smanga')
-  const metadata = readMetadata(path.join(sourceMeta, 'meta.json'))
+  const metadata = readGentlemanMetadata(path.join(sourceMeta, 'meta.json'))
   for (const [name, archiveSources] of groupArchiveSources(mangaDir)) {
     const archive = path.resolve(outputDir, name)
     if (isSameOrInside(archive, mangaDir) || isSameOrInside(mangaDir, archive)) {
@@ -367,10 +390,19 @@ export async function organizeGentlemanImages(mangaDir: string, outputDir: strin
     if (fs.existsSync(sourceMeta)) {
       const targetMeta = path.join(archive, '.smanga')
       const metaFile = path.join(targetMeta, 'meta.json')
-      const expected = readGentlemanArchivePages(readMetadata(metaFile))
+      const previous = readGentlemanMetadata(metaFile)
+      const expected = readGentlemanArchivePages(previous)
+      const pageSources = readGentlemanArchivePageSources(previous)
       const verified = getVerifiedSources(mangaDir, archiveSources, metadata?.chapters)
       for (const [chapter, files] of projectVerifiedPages(archiveSources, verified, chapterMaps)) {
         expected.set(chapter, new Set([...(expected.get(chapter) ?? []), ...files.keys()]))
+        const sources = pageSources.get(chapter) ?? new Map()
+        for (const [page, file] of files) {
+          if (!sources.has(page)) {
+            sources.set(page, { page, chapter: path.basename(path.dirname(file)), file: path.basename(file) })
+          }
+        }
+        pageSources.set(chapter, sources)
       }
       await fs.promises.cp(sourceMeta, targetMeta, { recursive: true })
       if (metadata && expected.size) {
@@ -378,6 +410,7 @@ export async function organizeGentlemanImages(mangaDir: string, outputDir: strin
           name: chapter,
           imageCount: names.size,
           pages: [...names],
+          pageSources: [...(pageSources.get(chapter)?.values() ?? [])],
         }))
         writeMangaMetadata(metaFile, { ...metadata, archiveChapters })
       }

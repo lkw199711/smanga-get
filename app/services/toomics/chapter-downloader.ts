@@ -20,6 +20,7 @@ export class ToomicsChapterDownloader {
       scrollDelay: number
       maxRetry: number
       fastScrollDurationMs: number
+      archiveRoot?: string
       onProgress?: { report: (message: string) => void; message: (message: string) => void }
     }
   ) {}
@@ -38,7 +39,11 @@ export class ToomicsChapterDownloader {
       if (missingPages.length === 0) {
         if (!cache) return
 
-        cache.publish(result.imageCount, () => saveImageCount?.(result.imageCount))
+        await cache.publish(
+          result.imageCount,
+          () => saveImageCount?.(result.imageCount),
+          this.options.archiveRoot
+        )
         write_log(`[chapter download] ${chapterName} 下载完成`)
         this.options.onProgress?.report(`${chapterName} 下载完成`)
         await delay(1000)

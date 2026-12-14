@@ -1,9 +1,11 @@
 import fs from 'node:fs/promises'
+import { createReadStream, type ReadStream } from 'node:fs'
 import path from 'node:path'
 import unzipper from 'unzipper'
 import { isGentlemanNamedCover } from '#utils/gentleman-archive-pages'
-import { minimumPageSize } from './toomics/chapter-cache.js'
 import { isImageFile } from '../utils/manga-image-names.mjs'
+
+export const minimumPageSize = 250
 
 export type PageFile = { name: string; size: number }
 type PageRange = [firstPage: number, lastPage: number]
@@ -141,17 +143,35 @@ export async function readChapterPageFiles(
   archive: boolean
 ): Promise<PageFile[]> {
   if (archive) {
-    const { files } = await unzipper.Open.file(chapterPath)
-    return files
-      .filter((file) => file.type === 'File' && isImageFile(file.path))
-      .filter(
-        (file) =>
-          !file.path.split(/[\\/]/).some((part) => part.startsWith('.') || part === '__MACOSX')
-      )
-      .map((file) => ({
-        name: path.posix.basename(file.path.replace(/\\/g, '/')),
-        size: file.uncompressedSize,
-      }))
+    const streams: { reader: ReadStream; closed: Promise<void> }[] = []
+    try {
+      const { files } = await unzipper.Open.custom({
+        size: async () => (await fs.stat(chapterPath)).size,
+        stream(start, length) {
+          const reader = createReadStream(chapterPath, {
+            start,
+            end: length ? start + length - 1 : undefined,
+          })
+          const closed = new Promise<void>((resolve) => reader.once('close', resolve))
+          streams.push({ reader, closed })
+          return reader
+        },
+      })
+      return files
+        .filter((file) => file.type === 'File' && isImageFile(file.path))
+        .filter(
+          (file) =>
+            !file.path.split(/[\\/]/).some((part) => part.startsWith('.') || part === '__MACOSX')
+        )
+        .map((file) => ({
+          name: path.posix.basename(file.path.replace(/\\/g, '/')),
+          size: file.uncompressedSize,
+        }))
+    } finally {
+      // 目录读取完成后归档可能立即被替换，Windows 要求先关闭所有读句柄。
+      for (const { reader } of streams) reader.destroy()
+      await Promise.all(streams.map(({ closed }) => closed))
+    }
   }
 
   const files: PageFile[] = []

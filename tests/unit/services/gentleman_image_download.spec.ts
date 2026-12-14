@@ -6,6 +6,8 @@ import { mock } from 'node:test'
 import sharp from 'sharp'
 import { test } from '@japa/runner'
 import Gentleman from '#services/gentleman'
+import { auditChapterImages } from '#services/image-audit'
+import { readChapterPageFiles } from '#services/chapter-page-audit'
 import { gentlemanBrowser } from '#api/browser'
 import { MangaTask } from '#api/task'
 import MangaResult from '#models/manga_result'
@@ -14,6 +16,7 @@ import { getTestDataRoot } from '#tests/helpers/test_data_dir'
 import { assertGentlemanDownloadResult } from '#tests/helpers/download_assertions'
 import { get_config, set_config } from '#utils/index'
 import { hasChapterRepair, markChapterForRepair } from '#utils/chapter-repair'
+import { zip_directory } from '#utils/zip'
 
 test.group('Gentleman image download', (group) => {
   const root = path.join(getTestDataRoot(), 'unit', 'gentleman-image-download')
@@ -541,7 +544,9 @@ test.group('Gentleman image download', (group) => {
     assert.equal(unexpectedPageCreations, 0)
   })
 
-  test('resumes a merged chapter from its per-image progress log', async ({ assert }) => {
+  test('resumes a marked Gentleman chapter and replaces its organized ZIP after verification', async ({
+    assert,
+  }) => {
     const service = new Gentleman({
       website: 'gentleman',
       id: 1,
@@ -556,6 +561,35 @@ test.group('Gentleman image download', (group) => {
     const chapterName = 'Resume Test 1話'
     const chapterPath = path.join(downloadPath, 'Resume Test', chapterName)
     const downloadingPath = `${chapterPath}.downloading`
+    const archiveBook = path.join(organizePath, 'Resume Test')
+    const archive = path.join(archiveBook, '001.zip')
+    const archiveMeta = path.join(archiveBook, '.smanga')
+    const fixture = path.join(root, 'partial-archive')
+    fs.mkdirSync(fixture)
+    fs.writeFileSync(path.join(fixture, '001.jpg'), Buffer.alloc(300))
+    fs.mkdirSync(archiveMeta, { recursive: true })
+    fs.writeFileSync(path.join(archiveMeta, 'meta.json'), JSON.stringify({
+      title: 'Resume Test',
+      chapters: [{ name: chapterName, imageCount: 2 }],
+      archiveChapters: [{
+        name: '001',
+        imageCount: 2,
+        pages: ['001.jpg', '002.jpg'],
+        pageSources: [
+          { page: '001.jpg', chapter: chapterName, file: '091.jpg' },
+          { page: '002.jpg', chapter: chapterName, file: '092.jpg' },
+        ],
+      }],
+    }))
+    await zip_directory(fixture, archive)
+    const oldZip = fs.readFileSync(archive)
+    const audit = await auditChapterImages('gentleman', [[
+      { directory: downloadPath, role: 'download' },
+      { directory: organizePath, role: 'organized' },
+    ]], { deleteMissingArchives: true, log() {} })
+    assert.equal(audit.marked, 1)
+    assert.deepEqual(fs.readFileSync(archive), oldZip)
+    assert.isFalse(fs.existsSync(chapterPath))
     fs.mkdirSync(downloadingPath, { recursive: true })
     fs.writeFileSync(path.join(downloadingPath, '091.jpg'), 'already-downloaded')
     fs.writeFileSync(
@@ -602,7 +636,22 @@ test.group('Gentleman image download', (group) => {
 
     const chapter = { name: chapterName, url: chapterUrl, imageNum: 2, images: [] }
     try {
-      await (service as any).download_chapter_images(chapter)
+      const rename = fs.renameSync
+      const locked = mock.method(fs, 'renameSync', (source: fs.PathLike, target: fs.PathLike) => {
+        if (target === archive) throw new Error('archive locked')
+        rename(source, target)
+      })
+      try {
+        await assert.rejects(async () => {
+          await (service as any).download_chapter_images(chapter, chapterName)
+        }, /archive locked/)
+      } finally {
+        locked.mock.restore()
+      }
+      assert.deepEqual(fs.readFileSync(archive), oldZip)
+      assert.isTrue(hasChapterRepair(chapterPath))
+      assert.isFalse(fs.existsSync(chapterPath))
+      await (service as any).download_chapter_images(chapter, chapterName)
     } finally {
       gentlemanBrowser.new_page = originalNewPage
     }
@@ -611,6 +660,10 @@ test.group('Gentleman image download', (group) => {
     assert.equal(fs.readFileSync(path.join(chapterPath, '091.jpg'), 'utf-8'), 'already-downloaded')
     assert.equal(fs.readFileSync(path.join(chapterPath, '092.jpg'), 'utf-8'), 'newly-downloaded')
     assert.isFalse(fs.existsSync(downloadingPath))
+    assert.isFalse(hasChapterRepair(chapterPath))
+    assert.deepEqual((await readChapterPageFiles(archive, true)).map(({ name }) => name).sort(), [
+      '001.jpg', '002.jpg',
+    ])
     assert.deepEqual(chapter.images, [firstImageUrl, secondImageUrl])
   })
 

@@ -2,7 +2,8 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { test } from '@japa/runner'
 import { auditChapterImages } from '#services/image-audit'
-import { organizeGentlemanImages } from '#services/gentleman-organize'
+import { organizeGentlemanImages, projectGentlemanRepairPages } from '#services/gentleman-organize'
+import { publishChapterWithArchives } from '#services/chapter-archive-repair'
 import { MangaTask } from '#api/task'
 import { get_config, replace_config } from '#utils/index'
 import { readImageAuditLog, listImageAuditLogDates } from '#utils/image-audit-log'
@@ -39,12 +40,13 @@ test('the Toomics queue task uses configured paths and writes the separate audit
       'toomics': {},
       'toomics-sc': {},
       'toomics-en': {},
-      'toomics-tc': { compressPath: path.dirname(book) },
+      'toomics-tc': { downloadPath: path.join(root, 'Download'), compressPath: path.dirname(book) },
     })
     const queue = new MangaTask([{ website: 'toomics-image-audit', id: 0, name: '测试缺图检测' }])
     await queue.run()
-    assert.isFalse(fs.existsSync(archive))
-    assert.include(readImageAuditLog(), `已删除缺图 ZIP ${archive}`)
+    assert.isTrue(fs.existsSync(archive))
+    assert.isTrue(hasChapterRepair(path.join(root, 'Download', 'Book', 'Chapter 1')))
+    assert.include(readImageAuditLog(), `已保留缺图 ZIP 并标记待修复 ${archive}`)
     assert.include(listImageAuditLogDates(), new Date().toISOString().slice(0, 10))
   } finally {
     replace_config(config)
@@ -158,15 +160,17 @@ test('legacy chapters still check gaps, empty images, small files, and duplicate
     assert.deepEqual(result, {
       checked: 7,
       incomplete: 4,
-      marked: 1,
+      marked: 3,
       rebuilt: 1,
-      deleted: 2,
+      deleted: 0,
       warnings: 2,
       withoutCount: 7,
       errors: 0,
     })
-    assert.isFalse(fs.existsSync(path.join(book, 'Gap.zip')))
-    assert.isFalse(fs.existsSync(path.join(book, 'Empty.zip')))
+    assert.isTrue(fs.existsSync(path.join(book, 'Gap.zip')))
+    assert.isTrue(fs.existsSync(path.join(book, 'Empty.zip')))
+    assert.isTrue(hasChapterRepair(path.join(book, 'Gap')))
+    assert.isTrue(hasChapterRepair(path.join(book, 'Empty')))
     assert.isTrue(fs.existsSync(path.join(book, 'Suspicious.zip')))
     assert.isTrue(fs.existsSync(path.join(book, 'Contiguous.zip')))
     assert.deepEqual(
@@ -207,15 +211,19 @@ test('Gentleman checks legacy ZIP sequences without comparing separate chapter g
 
     const result = await auditChapterImages(
       'gentleman',
-      [[{ directory: book, role: 'archive', singleManga: true }]],
+      [[
+        { directory: path.join(root, 'download'), role: 'download' },
+        { directory: book, role: 'archive', singleManga: true },
+      ]],
       { deleteMissingArchives: true, log: (message) => messages.push(message) }
     )
 
     assert.equal(result.checked, 3)
     assert.equal(result.withoutCount, 3)
     assert.equal(result.incomplete, 1)
-    assert.equal(result.deleted, 1)
-    assert.isFalse(fs.existsSync(path.join(book, '010.zip')))
+    assert.equal(result.deleted, 0)
+    assert.isTrue(fs.existsSync(path.join(book, '010.zip')))
+    assert.isTrue(messages.some((message) => message.includes('无法确定整理 ZIP 对应的原始下载章节')))
     assert.isTrue(fs.existsSync(path.join(book, '011.zip')))
     assert.isTrue(fs.existsSync(path.join(book, '012.zip')))
     assert.isTrue(
@@ -282,14 +290,18 @@ test('a merged Gentleman chapter checks the ZIPs against the pages routed to eac
     await organizeGentlemanImages(rawBook, organized)
     const archiveMetadata = path.join(path.dirname(missingZip), '.smanga')
     fs.mkdirSync(archiveMetadata)
-    fs.copyFileSync(
-      path.join(organized, 'Book', '.smanga', 'meta.json'),
-      path.join(archiveMetadata, 'meta.json')
-    )
+    const meta = JSON.parse(fs.readFileSync(path.join(organized, 'Book', '.smanga', 'meta.json'), 'utf8'))
+    assert.equal(meta.archiveChapters[0].pageSources[0].chapter, sourceName)
+    for (const chapter of meta.archiveChapters) delete chapter.pageSources
+    fs.writeFileSync(path.join(archiveMetadata, 'meta.json'), JSON.stringify(meta))
     await zip_directory(normalized, missingZip)
+    const downloadForRepair = path.join(root, 'new-download')
     const archiveOnly = await auditChapterImages(
       'gentleman',
-      [[{ directory: archive, role: 'archive' }]],
+      [[
+        { directory: downloadForRepair, role: 'download' },
+        { directory: archive, role: 'archive' },
+      ]],
       {
         deleteMissingArchives: true,
         log() {},
@@ -298,15 +310,63 @@ test('a merged Gentleman chapter checks the ZIPs against the pages routed to eac
     assert.deepEqual(archiveOnly, {
       checked: 2,
       incomplete: 1,
-      marked: 0,
+      marked: 1,
       rebuilt: 0,
-      deleted: 1,
+      deleted: 0,
       warnings: 0,
       withoutCount: 0,
       errors: 0,
     })
-    assert.isFalse(fs.existsSync(missingZip))
+    assert.isTrue(fs.existsSync(missingZip))
+    assert.isTrue(hasChapterRepair(path.join(downloadForRepair, 'Book', sourceName)))
     assert.isTrue(fs.existsSync(completeZip))
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('a Gentleman ZIP with multiple sources is replaced after the last source is verified', async ({
+  assert,
+}) => {
+  const root = fs.mkdtempSync(path.join(getTestDataRoot(), 'image-audit-multiple-sources-'))
+  const download = path.join(root, 'download')
+  const book = path.join(download, 'Book')
+  const archive = path.join(root, 'archive')
+  const sources = ['Album A', 'Album B']
+  const target = path.join(archive, 'Book', '001.zip')
+  try {
+    writeMetadata(book, sources.map((name) => ({ name, imageCount: 1 })))
+    writePages(path.join(book, sources[0]), ['001001.jpg'])
+    writePages(path.join(book, sources[1]), ['001002.jpg'])
+    await organizeGentlemanImages(book, archive)
+    const partial = path.join(root, 'partial')
+    writePages(partial, ['001.jpg'])
+    await zip_directory(partial, target)
+    const oldZip = fs.readFileSync(target)
+    fs.renameSync(path.join(archive, 'Book', '001'), path.join(root, 'organized-original'))
+    for (const [index, name] of sources.entries()) {
+      fs.renameSync(path.join(book, name), path.join(root, `saved-${index}`))
+    }
+
+    const scanned = await auditChapterImages('gentleman', [[
+      { directory: download, role: 'download' },
+      { directory: archive, role: 'organized' },
+    ]], { deleteMissingArchives: true, log() {} })
+    assert.equal(scanned.marked, 2)
+    for (const [index, name] of sources.entries()) {
+      const chapter = path.join(book, name)
+      const staged = `${chapter}.downloading`
+      fs.renameSync(path.join(root, `saved-${index}`), staged)
+      await publishChapterWithArchives(staged, chapter, 1, undefined, {
+        organizedRoot: archive,
+        project: (item) => projectGentlemanRepairPages(staged, chapter, item),
+      })
+      assert.isFalse(hasChapterRepair(chapter))
+      if (index === 0) assert.deepEqual(fs.readFileSync(target), oldZip)
+    }
+    assert.deepEqual((await readChapterPageFiles(target, true)).map(({ name }) => name).sort(), [
+      '001.jpg', '002.jpg',
+    ])
   } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }

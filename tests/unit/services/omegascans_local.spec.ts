@@ -1,17 +1,23 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { mock } from 'node:test'
 import { test } from '@japa/runner'
+import { mangaTask } from '#api/task'
 import OmegaScans from '#services/omegascans'
+import OmegaScansUpdate from '#services/omegascans-update'
+import { auditChapterImages } from '#services/image-audit'
+import { readChapterPageFiles } from '#services/chapter-page-audit'
 import { omegascansBrowser } from '#api/browser'
 import {
   countLocalChapters,
   getLocalChapterNames,
   localChapterExists,
 } from '#services/omegascans_local'
-import { getTestDataRoot } from '#tests/helpers/test_data_dir'
+import { getTestDataDir, getTestDataRoot } from '#tests/helpers/test_data_dir'
 import { writeChapterImageCount } from '#utils/chapter-meta'
 import { hasChapterRepair, markChapterForRepair } from '#utils/chapter-repair'
 import { get_config, set_config } from '#utils/index'
+import { zip_directory } from '#utils/zip'
 
 test.group('OmegaScans local chapters', (group) => {
   const root = path.join(getTestDataRoot(), 'unit', 'omegascans-local')
@@ -192,6 +198,147 @@ test.group('OmegaScans local chapters', (group) => {
       assert.deepEqual(archiveMeta.chapters, [{ ...chapter, imageCount: 2 }, legacyChapter])
     } finally {
       omegascansBrowser.save_cookie = originalSaveCookie
+    }
+  })
+
+  test('a ZIP-only chapter stays archived until the completed manga scan and download repair it', async ({
+    assert,
+  }) => {
+    const missingDownloadPath = path.join(root, 'missing-download')
+    const book = path.join(missingDownloadPath, mangaName)
+    const chapter = { id: 1, name: 'Chapter 1', slug: 'chapter-1' }
+    const chapterPath = path.join(book, chapter.name)
+    const archive = path.join(mangaCompressFolder, `${chapter.name}.ZIP`)
+    const zipSource = path.join(root, 'zip-source')
+    const metadata = { status: 'Completed', chapters: [{ ...chapter, imageCount: 2 }] }
+    fs.mkdirSync(zipSource)
+    fs.writeFileSync(path.join(zipSource, '00001.jpg'), Buffer.alloc(300))
+    fs.mkdirSync(path.join(mangaCompressFolder, '.smanga'))
+    fs.writeFileSync(
+      path.join(mangaCompressFolder, '.smanga', 'meta.json'),
+      JSON.stringify(metadata)
+    )
+    await zip_directory(zipSource, archive)
+    const originalZip = fs.readFileSync(archive)
+    set_config({
+      omegascans: {
+        ...originalConfig,
+        downloadPath: missingDownloadPath,
+        compressPath,
+        autoCompress: false,
+        e2eFastMode: true,
+      },
+    })
+
+    const audit = await auditChapterImages(
+      'omegascans',
+      [[
+        { directory: missingDownloadPath, role: 'download' },
+        { directory: compressPath, role: 'archive' },
+      ]],
+      { deleteMissingArchives: true, log: () => {} }
+    )
+    assert.equal(audit.marked, 1)
+    assert.equal(audit.deleted, 0)
+    assert.equal(audit.errors, 0)
+    assert.deepEqual(fs.readFileSync(archive), originalZip)
+    assert.isFalse(fs.existsSync(chapterPath))
+    assert.isTrue(hasChapterRepair(chapterPath))
+
+    const metaFolder = path.join(book, '.smanga')
+    fs.mkdirSync(metaFolder)
+    fs.writeFileSync(path.join(metaFolder, 'meta.json'), JSON.stringify(metadata))
+    const now = new Date()
+    const date = [now.getFullYear(), now.getMonth() + 1, now.getDate()]
+      .map((value) => String(value).padStart(2, '0'))
+      .join('-')
+    const snapshot = path.join(getTestDataDir(), 'snapshots', 'omegascans', `${date}.json`)
+    const catalog = path.join(getTestDataDir(), 'omegascans.json')
+    const saved = new Map(
+      [snapshot, catalog].map((file) => [
+        file,
+        fs.existsSync(file) ? fs.readFileSync(file) : undefined,
+      ])
+    )
+    const queued: Parameters<typeof mangaTask.add>[0][] = []
+    const add = mock.method(mangaTask, 'add', (task: Parameters<typeof mangaTask.add>[0]) => {
+      queued.push(task)
+    })
+    try {
+      fs.mkdirSync(path.dirname(snapshot), { recursive: true })
+      fs.writeFileSync(snapshot, JSON.stringify({
+        data: [{
+          id: 1,
+          title: mangaName,
+          status: 'Completed',
+          series_slug: 'test-manga',
+          meta: { chapters_count: 1 },
+        }],
+      }))
+      await new OmegaScansUpdate({}).start()
+    } finally {
+      add.mock.restore()
+      for (const [file, previous] of saved) {
+        if (previous) fs.writeFileSync(file, previous)
+        else fs.rmSync(file, { force: true })
+      }
+    }
+    assert.lengthOf(queued, 1)
+
+    const service = new OmegaScans(queued[0])
+    service.meta = { slug: 'test-manga' }
+    service.page_open = async () => {
+      service.page = {
+        goto: async () => {},
+        content: async () =>
+          '<img src="https://example.test/uploads/first.jpg"><img src="https://example.test/uploads/second.jpg">',
+        close: async () => {},
+      }
+    }
+    const requests: string[] = []
+    let available = false
+    service.download_image = async (url, file) => {
+      const name = path.basename(url)
+      requests.push(name)
+      if (!available && name === 'second.jpg') throw new Error('image unavailable')
+      fs.writeFileSync(file, Buffer.alloc(300))
+    }
+    const saveCookie = mock.method(omegascansBrowser, 'save_cookie', async () => {})
+    try {
+      await assert.rejects(async () => {
+        await service.download_chapter(chapter)
+      }, /第 2\/2 张图片下载失败/)
+      assert.deepEqual(fs.readFileSync(archive), originalZip)
+      assert.isTrue(hasChapterRepair(chapterPath))
+      assert.isFalse(fs.existsSync(chapterPath))
+
+      available = true
+      const renameSync = fs.renameSync
+      const replaceZip = mock.method(fs, 'renameSync', (from: fs.PathLike, to: fs.PathLike) => {
+        if (to === archive) throw new Error('ZIP is locked')
+        renameSync(from, to)
+      })
+      try {
+        await assert.rejects(async () => {
+          await service.download_chapter(chapter)
+        }, /ZIP is locked/)
+      } finally {
+        replaceZip.mock.restore()
+      }
+      assert.deepEqual(fs.readFileSync(archive), originalZip)
+      assert.isTrue(hasChapterRepair(chapterPath))
+      assert.isFalse(fs.existsSync(chapterPath))
+
+      assert.isTrue(await service.download_chapter(chapter))
+      assert.deepEqual(
+        (await readChapterPageFiles(archive, true)).map((file) => file.name).sort(),
+        ['00000.jpg', '00001.jpg']
+      )
+      assert.deepEqual(requests, ['first.jpg', 'second.jpg', 'second.jpg', 'second.jpg', 'second.jpg'])
+      assert.isFalse(hasChapterRepair(chapterPath))
+      assert.isFalse(await service.check_update())
+    } finally {
+      saveCookie.mock.restore()
     }
   })
 })

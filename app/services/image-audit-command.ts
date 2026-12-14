@@ -13,7 +13,7 @@ export abstract class ImageAuditCommand extends BaseCommand {
   @flags.boolean({ description: '将指定目录视为单部漫画' })
   declare manga: boolean
 
-  @flags.boolean({ description: '标记缺图目录，并重建或删除确认缺图的 ZIP' })
+  @flags.boolean({ description: '标记缺图章节并按站点的规则处理缺图 ZIP' })
   declare deleteMissingArchives: boolean
 
   @flags.boolean({ description: '输出 JSON 结果' })

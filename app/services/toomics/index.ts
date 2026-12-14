@@ -148,6 +148,7 @@ export default class Toomics {
     })
 
     this.chapterDownloader = new ToomicsChapterDownloader({
+      archiveRoot: this.compressPath,
       mangaUrl: this.mangaUrl,
       scrollStep: this.scrollStep,
       scrollDelay: this.scrollDelay,
@@ -363,6 +364,11 @@ export default class Toomics {
     // 复制元数据到压缩目录
     copy_folder(this.metaFolder, path.join(this.mangaCompressPath, '.smanga'))
 
+    const archived = new Set(
+      fs.readdirSync(this.mangaCompressPath, { withFileTypes: true })
+        .filter((entry) => entry.isFile() && /\.zip$/i.test(entry.name))
+        .map((entry) => entry.name.slice(0, -4))
+    )
     const chapters = fs.readdirSync(this.mangaPath)
     const repairs = pendingChapterRepairs(this.mangaPath)
     const failedChapters = get_failed_chapters() || []
@@ -386,7 +392,7 @@ export default class Toomics {
         }
 
         const zipPath = path.join(this.mangaCompressPath, chapter + '.zip')
-        if (fs.existsSync(zipPath)) continue // 已压缩则跳过（增量）
+        if (archived.has(chapter) || fs.existsSync(zipPath)) continue
         await zip_directory(fullPath, zipPath)
       }
     }

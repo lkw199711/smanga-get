@@ -3,9 +3,19 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { chapterDownloadSuffix, get_config, make_can_be_floder } from '#utils/index'
 import { appendImageAuditLog } from '#utils/image-audit-log'
-import { hasChapterRepair, markChapterForRepair } from '#utils/chapter-repair'
+import {
+  hasChapterRepair,
+  isRepairFileName,
+  markChapterForRepair,
+  type ArchivePageSource,
+  type RepairArchive,
+} from '#utils/chapter-repair'
 import { zip_directory, zipFiles } from '#utils/zip'
-import { isGentlemanNamedCover, readGentlemanArchivePages } from '#utils/gentleman-archive-pages'
+import {
+  isGentlemanNamedCover,
+  readGentlemanArchivePages,
+  readGentlemanArchivePageSources,
+} from '#utils/gentleman-archive-pages'
 import { isSameOrInside } from '../utils/manga-image-names.mjs'
 import {
   checkNumberedPageFiles,
@@ -41,7 +51,13 @@ type Reporter = {
   message: (message: string) => void
 }
 type ChapterCounts = Map<string, number | null>
-type BookCounts = { counts: ChapterCounts; archivePages: Map<string, Set<string>> }
+type BookCounts = {
+  counts: ChapterCounts
+  chapters: Set<string>
+  title?: string
+  archivePages: Map<string, Set<string>>
+  archiveSources: Map<string, Map<string, ArchivePageSource>>
+}
 type Book = BookCounts & { name: string; directory: string; root: AuditRoot }
 type Artifact = { book: Book; name: string; file: string; archive: boolean }
 type Expectation = number | Set<string>
@@ -96,7 +112,10 @@ async function readChapterCounts(
   log: (message: string) => void
 ): Promise<BookCounts | null> {
   const counts: ChapterCounts = new Map()
+  const chapters = new Set<string>()
+  let title: string | undefined
   const archivePages = new Map<string, Set<string>>()
+  const archiveSources = new Map<string, Map<string, ArchivePageSource>>()
   for (const file of metaFiles(directory)) {
     try {
       const meta = JSON.parse(await fs.readFile(file, 'utf-8'))
@@ -107,17 +126,23 @@ async function readChapterCounts(
       )
         return null
       if (site === 'gentleman') {
+        if (!title && typeof meta.title === 'string') title = make_can_be_floder(meta.title)
         for (const [name, pages] of readGentlemanArchivePages(meta)) {
           if (!archivePages.has(name)) archivePages.set(name, pages)
+        }
+        for (const [name, sources] of readGentlemanArchivePageSources(meta)) {
+          if (!archiveSources.has(name)) archiveSources.set(name, sources)
         }
       }
       if (!Array.isArray(meta?.chapters)) continue
       for (const chapter of meta.chapters) {
         if (typeof chapter?.name !== 'string') continue
+        const chapterName = make_can_be_floder(chapter.name)
+        if (!isRepairFileName(chapterName)) continue
+        chapters.add(chapterName)
         const imageCount = chapter.imageCount
         if (!Number.isSafeInteger(imageCount) || imageCount <= 0) continue
-        const name = normalizeName(make_can_be_floder(chapter.name))
-        if (!name) continue
+        const name = normalizeName(chapterName)
         const existing = counts.get(name)
         counts.set(name, existing === undefined || existing === imageCount ? imageCount : null)
       }
@@ -125,7 +150,7 @@ async function readChapterCounts(
       if (!isMissing(error)) log(`无法读取元数据 ${file} (${error})`)
     }
   }
-  return { counts, archivePages }
+  return { counts, chapters, title, archivePages, archiveSources }
 }
 
 async function listBooks(
@@ -162,7 +187,9 @@ async function listBooks(
           })
       }
     } catch (error) {
-      log(`无法扫描目录 ${configured.directory} (${error})`)
+      if (configured.role !== 'download' || configured.singleManga || !isMissing(error)) {
+        log(`无法扫描目录 ${configured.directory} (${error})`)
+      }
     }
   }
   return books
@@ -199,6 +226,37 @@ function getDirectCount(artifact: Artifact, related: Book[]): number | undefined
   )
   const count = counts.values().next().value
   return counts.size === 1 && typeof count === 'number' ? count : undefined
+}
+
+function getGentlemanArchiveRepair(artifact: Artifact, related: Book[]) {
+  const book = artifact.book
+  const download = related.find((item) => item.root.role === 'download')
+  const pages = book.archivePages.get(artifact.name)
+  const routes = book.archiveSources.get(artifact.name)
+  const sources = pages && routes && [...pages].every((page) => routes.has(page))
+    ? [...pages].map((page) => routes.get(page)!)
+    : undefined
+  const known = [...(download?.chapters ?? []), ...book.chapters]
+  const archiveName = path.basename(artifact.file).slice(0, -4)
+  const bookName = path.basename(book.directory)
+  const manga = download ? path.basename(download.directory) : book.title || bookName
+  let chapters = sources ? [...new Set(sources.map((source) => source.chapter))] : []
+  if (!sources && !pages && known.some((name) => normalizeName(name) === artifact.name)) {
+    return { manga, chapters: [archiveName], projection: undefined }
+  }
+  if (!sources && normalizeName(manga) === book.name && /^\d+$/.test(archiveName)) {
+    const number = Number(archiveName)
+    const matches = new Set(known.filter((name) => {
+      const range = name.match(/(\d+)(?:\s*[-~～—至到]\s*(\d+))?\s*[話话章]/)
+      return range && Number(range[1]) <= number && number <= Number(range[2] ?? range[1])
+    }))
+    if (matches.size === 1) chapters = [...matches]
+  }
+  return {
+    manga,
+    chapters,
+    projection: { book: bookName, pages: pages ? [...pages] : undefined, sources },
+  }
 }
 
 function comparePages(site: ImageAuditSite, files: PageFile[], expected?: Expectation) {
@@ -309,21 +367,27 @@ export async function auditChapterImages(
     `开始离线缺图检测，${options.deleteMissingArchives ? '标记缺图章节并处理缺图 ZIP' : '只报告结果'}`
   )
 
-  const groups: Book[][] = []
+  const groups: { books: Book[]; downloadRoot?: AuditRoot }[] = []
   function logReadError(message: string) {
     summary.errors++
     log(message)
   }
 
   if (!libraries.length) logReadError('没有配置可检查的下载目录或归档目录')
-  for (const roots of libraries) groups.push(await listBooks(site, roots, logReadError))
-  options.reporter?.setTotal(groups.reduce((total, group) => total + group.length, 0))
+  for (const roots of libraries) {
+    groups.push({
+      books: await listBooks(site, roots, logReadError),
+      downloadRoot: roots.find((root) => root.role === 'download'),
+    })
+  }
+  options.reporter?.setTotal(groups.reduce((total, group) => total + group.books.length, 0))
   const inspected = new Set<string>()
 
   async function check(
     artifact: Artifact,
     expected?: Expectation,
-    source?: ArchiveSource
+    source?: ArchiveSource,
+    repair?: { downloadRoot?: AuditRoot; mapped: boolean; related: Book[] }
   ): Promise<'counted' | 'local' | undefined> {
     if (inspected.has(normalizeName(artifact.file))) return
     inspected.add(normalizeName(artifact.file))
@@ -382,6 +446,29 @@ export async function auditChapterImages(
         }
       }
 
+      if (repair?.mapped && expected instanceof Set) {
+        const rawBook = repair.related.find((book) => book.root.role === 'download')
+        const routes = artifact.book.archiveSources.get(artifact.name)
+        if (rawBook && routes) {
+          const originalPages = new Map<string, string>()
+          for (const page of expected) {
+            const route = routes.get(page)
+            if (!route) break
+            const file = path.join(rawBook.directory, route.chapter, route.file)
+            try {
+              const realPath = await fs.realpath(file)
+              const stat = await fs.lstat(file)
+              if (!stat.isFile() || !stat.size || !isSameOrInside(realPath, rawBook.directory)) break
+              originalPages.set(page, file)
+            } catch (error) {
+              if (isMissing(error)) break
+              throw error
+            }
+          }
+          if (originalPages.size === expected.size) source = originalPages
+        }
+      }
+
       if (source) {
         const temporary = `${artifact.file}.${randomUUID()}.tmp`
         try {
@@ -407,22 +494,59 @@ export async function auditChapterImages(
           await fs.rename(temporary, artifact.file)
           summary.rebuilt++
           log(`已用完整原图重新压缩 ZIP ${artifact.file}`)
+          return
+        } catch (error) {
+          log(`重新压缩失败，保留旧 ZIP 并尝试标记 ${artifact.file} (${error})`)
         } finally {
-          await fs.rm(temporary, { force: true })
+          await fs.rm(temporary, { force: true }).catch((error) => {
+            log(`无法清理临时 ZIP ${temporary} (${error})`)
+          })
         }
-        return
       }
       await ensureUnchanged()
-      await fs.unlink(artifact.file)
-      summary.deleted++
-      log(`已删除缺图 ZIP ${artifact.file}`)
+      const downloadRoot = repair?.downloadRoot
+      if (!downloadRoot) throw new Error('缺少下载目录配置，已保留缺图 ZIP')
+      const name = path.basename(artifact.file)
+      const target = repair?.mapped
+        ? getGentlemanArchiveRepair(artifact, repair.related)
+        : {
+            manga: path.basename(artifact.book.directory),
+            chapters: [name.slice(0, -4)],
+            projection: undefined,
+          }
+      if (!target.chapters.length || !isRepairFileName(target.manga)) {
+        throw new Error('无法确定整理 ZIP 对应的原始下载章节，已保留缺图 ZIP')
+      }
+      await fs.mkdir(downloadRoot.directory, { recursive: true })
+      const root = await fs.realpath(downloadRoot.directory)
+      const mangaDirectory = downloadRoot.singleManga ? root : path.join(root, target.manga)
+      await fs.mkdir(mangaDirectory, { recursive: true })
+      if (!(await fs.lstat(mangaDirectory)).isDirectory() || !isSameOrInside(mangaDirectory, root)) {
+        throw new Error(`无效的待修复漫画目录 ${mangaDirectory}`)
+      }
+      const archive: RepairArchive = { location: artifact.book.root.role, name, projection: target.projection }
+      const related = repair?.related ?? []
+      const chapters = target.chapters.sort()
+      // 同一 ZIP 由多个下载章节组成时，最后一个章节负责发布，前面的章节先恢复原图。
+      for (const [index, chapter] of chapters.entries()) {
+        const chapterPath = path.join(mangaDirectory, chapter)
+        const minimum = target.projection
+          ? related.find((book) => book.root.role === 'download')?.counts.get(normalizeName(chapter))
+            ?? artifact.book.counts.get(normalizeName(chapter))
+            ?? (chapters.length === 1 ? result.expected ?? result.actual + 1 : undefined)
+          : result.expected ?? result.actual + 1
+        if (markChapterForRepair(chapterPath, minimum, index === chapters.length - 1 ? archive : undefined)) {
+          summary.marked++
+        }
+      }
+      log(`已保留缺图 ZIP 并标记待修复 ${artifact.file}`)
     } catch (error) {
       summary.errors++
       log(`无法检查或处理 ${artifact.file} (${error})`)
     }
   }
 
-  for (const books of groups) {
+  for (const { books, downloadRoot } of groups) {
     const projected = new Map<string, Map<string, Map<string, string>>>()
     const completeDirectories = new Map<string, string>()
     const pendingDirectories: Artifact[] = []
@@ -446,6 +570,9 @@ export async function auditChapterImages(
           if (artifact.archive) {
             archives.push(artifact)
             continue
+          }
+          if (book.root.role === 'download' && site === 'gentleman') {
+            book.chapters.add(path.basename(artifact.file))
           }
           // 整理后的数字话号可能是合并下载章节的一部分，不能套用原章节总页数。
           if (useProjection(artifact)) {
@@ -494,7 +621,15 @@ export async function auditChapterImages(
       const source =
         completeDirectories.get(sourceKey(artifact)) ??
         (mapped ? projectedFiles(artifact) : undefined)
-      await check(artifact, expected, source)
+      const related = byName.get(artifact.book.name) ?? []
+      const original = mapped && artifact.book.title
+        ? byName.get(normalizeName(artifact.book.title)) ?? []
+        : []
+      await check(artifact, expected, source, {
+        downloadRoot,
+        mapped,
+        related: [...related, ...original],
+      })
     }
   }
   const result = `已检查 ${summary.checked}，缺图 ${summary.incomplete}，待修复标记 ${summary.marked}，重建 ZIP ${summary.rebuilt}，删除 ZIP ${summary.deleted}，有图片异常 ${summary.warnings}，总页数未核对 ${summary.withoutCount}，错误 ${summary.errors}`

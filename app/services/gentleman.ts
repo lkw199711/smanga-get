@@ -21,8 +21,9 @@ import {
   make_can_be_floder,
   TaskPauseError,
 } from '#utils/index'
-import { writeChapterImageCount } from '#utils/chapter-meta'
-import { findChapterRepairName, pendingChapterRepairs, publishChapterDirectory } from '#utils/chapter-repair'
+import { writeChapterImageCount, writeMangaMetadata } from '#utils/chapter-meta'
+import { findChapterRepairName, pendingChapterRepairs } from '#utils/chapter-repair'
+import { publishChapterWithArchives } from './chapter-archive-repair.js'
 import { tryIndexMangaMetaFile } from '#api/manga'
 import { gentlemanBrowser } from '#api/browser'
 import {
@@ -33,6 +34,8 @@ import {
 import {
   isGentlemanNamedCover,
   organizeGentlemanImages,
+  projectGentlemanRepairPages,
+  readGentlemanMetadata,
   readGentlemanCoverJpeg,
 } from '#services/gentleman-organize'
 
@@ -169,7 +172,11 @@ export default class Gentleman {
     // ── 章节对比 ──
     write_log(`[gentleman] ${this.mangaName} 线上共解析到 ${this.chapters.length} 个章节`)
     const isRepair = (item: ChapterInfo) => this.repairName(item.name, repairs) !== undefined
-    const repairChapters = this.chapters.filter(isRepair)
+    const repairChapters = this.chapters.filter(isRepair).sort((left, right) => {
+      const a = this.repairName(left.name, repairs)!
+      const b = this.repairName(right.name, repairs)!
+      return a < b ? -1 : a > b ? 1 : 0
+    })
     const newChapters = this.limitChaptersToDownload(
       this.chapters.filter((item) => !isRepair(item) && !this.chapterExists(item.name))
     )
@@ -512,7 +519,21 @@ export default class Gentleman {
     const jpeg = await readGentlemanCoverJpeg(latestCover)
     if (!jpeg) return
     fs.writeFileSync(path.join(this.metaPath, 'cover.jpg'), jpeg)
-    if (!this.config.organize) copy_folder(this.metaPath, this.organizeMetaPath)
+    if (!this.config.organize) {
+      const sourceMeta = path.join(this.metaPath, 'meta.json')
+      const archiveMeta = path.join(this.organizeMetaPath, 'meta.json')
+      const previous = readGentlemanMetadata(archiveMeta)
+      if (Array.isArray(previous?.archiveChapters)) {
+        const metadata = readGentlemanMetadata(sourceMeta)
+        await fs.promises.cp(this.metaPath, this.organizeMetaPath, {
+          recursive: true,
+          filter: (source) => source !== sourceMeta,
+        })
+        if (metadata) writeMangaMetadata(archiveMeta, { ...metadata, archiveChapters: previous.archiveChapters })
+      } else {
+        copy_folder(this.metaPath, this.organizeMetaPath)
+      }
+    }
   }
 
   /** 将已下载的图片复制到整理目录，保留已有的归档文件。 */
@@ -1097,9 +1118,17 @@ export default class Gentleman {
       )
     }
 
-    publishChapterDirectory(downloadingPath, chapterPath, expectedCount, () => {
-      this.write_meta(repairName ? { ...item, name: repairName } : item, expectedCount)
-    })
+    await publishChapterWithArchives(
+      downloadingPath,
+      chapterPath,
+      expectedCount,
+      () => this.write_meta(repairName ? { ...item, name: repairName } : item, expectedCount),
+      {
+        archiveRoot: this.config.compressPath,
+        organizedRoot: this.organizePath,
+        project: (archive) => projectGentlemanRepairPages(downloadingPath, chapterPath, archive),
+      }
+    )
     fs.rmSync(path.join(chapterPath, chapterProgressFileName), { force: true })
     fs.rmSync(path.join(chapterPath, chapterPageProgressFileName), { force: true })
     write_log(

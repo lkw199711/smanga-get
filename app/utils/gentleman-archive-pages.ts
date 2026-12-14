@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { createNamePattern, createZeroSpecialPattern, isImageFile } from './manga-image-names.mjs'
+import { isArchivePageSource, type ArchivePageSource } from './chapter-repair.js'
 
 const encodedPattern = createNamePattern(3, 3)
 const zeroSpecialPattern = createZeroSpecialPattern(3)
@@ -34,6 +35,26 @@ export function readGentlemanArchivePages(metadata: unknown): Map<string, Set<st
       )
     )
     if (pages.size === chapter.imageCount) result.set(chapter.name, pages)
+  }
+  return result
+}
+
+export function readGentlemanArchivePageSources(metadata: unknown) {
+  const result = new Map<string, Map<string, ArchivePageSource>>()
+  const expected = readGentlemanArchivePages(metadata)
+  if (!expected.size) return result
+  for (const chapter of (metadata as { archiveChapters: { name: string; pageSources?: unknown }[] }).archiveChapters) {
+    const pages = expected.get(chapter?.name)
+    if (!pages || !Array.isArray(chapter.pageSources)) continue
+    result.set(
+      chapter.name,
+      new Map(
+        chapter.pageSources
+          .filter(isArchivePageSource)
+          .filter((source) => pages.has(source.page))
+          .map((source) => [source.page, source])
+      )
+    )
   }
   return result
 }

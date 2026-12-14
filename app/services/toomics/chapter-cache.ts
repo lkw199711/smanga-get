@@ -1,9 +1,10 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { chapterDownloadSuffix, write_log } from '#utils/index'
-import { publishChapterDirectory } from '#utils/chapter-repair'
+import { publishChapterWithArchives } from '../chapter-archive-repair.js'
+import { minimumPageSize } from '../chapter-page-audit.js'
 
-export const minimumPageSize = 250
+export { minimumPageSize } from '../chapter-page-audit.js'
 
 type ImageManifest = { chapterUrl: string; imageKeys: string[] }
 
@@ -72,8 +73,11 @@ export class ToomicsChapterCache {
     fs.renameSync(temporaryPath, this.imagePath(index))
   }
 
-  publish(imageCount: number, beforePublish?: () => void): void {
-    publishChapterDirectory(this.imagesFolder, this.chapterPath, imageCount, beforePublish)
+  async publish(imageCount: number, beforePublish?: () => void, archiveRoot?: string): Promise<void> {
+    await publishChapterWithArchives(this.imagesFolder, this.chapterPath, imageCount, beforePublish, {
+      archiveRoot,
+      numbered: true,
+    })
     try {
       fs.rmSync(this.folder, { recursive: true, force: true })
     } catch (error) {

@@ -4,18 +4,24 @@ import { mock } from 'node:test'
 import { test } from '@japa/runner'
 import { toomicsBrowser } from '#api/browser'
 import { MangaTask } from '#api/task'
+import { auditChapterImages } from '#services/image-audit'
+import { readChapterPageFiles } from '#services/chapter-page-audit'
 import { PassThroughScheduler } from '#services/scheduler'
 import { ToomicsChapterDownloader } from '#services/toomics/chapter-downloader'
 import { hasToomicsChapterUpdate, toomicsChapterExists } from '#services/toomics/local-chapters'
 import { getTestDataRoot } from '#tests/helpers/test_data_dir'
 import { writeChapterImageCount } from '#utils/chapter-meta'
-import { hasChapterRepair, markChapterForRepair } from '#utils/chapter-repair'
+import { hasChapterRepair } from '#utils/chapter-repair'
+import { zip_directory } from '#utils/zip'
 
 test('Toomics retries a missing last page, resumes cached pages, and publishes only the full chapter', async ({
   assert,
 }) => {
-  const mangaFolder = fs.mkdtempSync(path.join(getTestDataRoot(), 'toomics-resume-'))
-  const compressFolder = path.join(mangaFolder, '.compress')
+  const root = fs.mkdtempSync(path.join(getTestDataRoot(), 'toomics-resume-'))
+  const mangaFolder = path.join(root, 'download', 'Book')
+  const archiveRoot = path.join(root, 'compress')
+  const compressFolder = path.join(archiveRoot, 'Book')
+  const archive = path.join(compressFolder, 'Chapter 1.zip')
   const chapter = {
     chapterName: 'Chapter 1',
     url: 'https://toomics.example.test/tc/chapter/1',
@@ -67,6 +73,7 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
   }))
   const newDownloader = () =>
     new ToomicsChapterDownloader({
+      archiveRoot,
       maxRetry: 1,
       mangaUrl: 'https://toomics.example.test/tc/series/1',
       scrollStep: 400,
@@ -76,11 +83,23 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     })
 
   try {
-    fs.mkdirSync(metaFolder)
+    fs.mkdirSync(metaFolder, { recursive: true })
     fs.writeFileSync(metaFile, JSON.stringify({ chapters: [legacyChapter, metadata] }))
     fs.mkdirSync(chapter.downloadPath)
     fs.writeFileSync(path.join(chapter.downloadPath, '00000.jpg'), 'previous original')
-    markChapterForRepair(chapter.downloadPath, 2)
+    const archiveMeta = path.join(compressFolder, '.smanga')
+    fs.mkdirSync(archiveMeta, { recursive: true })
+    fs.writeFileSync(path.join(archiveMeta, 'meta.json'), JSON.stringify({
+      chapters: [{ ...metadata, imageCount: 2 }],
+    }))
+    await zip_directory(chapter.downloadPath, archive)
+    const oldZip = fs.readFileSync(archive)
+    const audit = await auditChapterImages('toomics', [[
+      { directory: mangaFolder, role: 'download', singleManga: true },
+      { directory: archiveRoot, role: 'archive' },
+    ]], { deleteMissingArchives: true, log() {} })
+    assert.equal(audit.marked, 1)
+    assert.deepEqual(fs.readFileSync(archive), oldZip)
     assert.isTrue(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
     await assert.rejects(async () => {
       await newDownloader().downloadChapter(chapter, saveImageCount)
@@ -90,6 +109,7 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     assert.deepEqual(completed, [])
     assert.equal(fs.readFileSync(path.join(chapter.downloadPath, '00000.jpg'), 'utf-8'), 'previous original')
     assert.isTrue(hasChapterRepair(chapter.downloadPath))
+    assert.deepEqual(fs.readFileSync(archive), oldZip)
     assert.deepEqual(fs.readdirSync(path.join(cacheFolder, 'images')), ['00000.jpg'])
     assert.isTrue(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
     assert.isTrue(toomicsChapterExists(mangaFolder, compressFolder, chapter.chapterName))
@@ -126,11 +146,14 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     assert.deepEqual(fs.readFileSync(path.join(chapter.downloadPath, '00001.jpg')), lastPage)
     assert.isFalse(fs.existsSync(cacheFolder))
     assert.isFalse(hasChapterRepair(chapter.downloadPath))
+    assert.deepEqual((await readChapterPageFiles(archive, true)).map((file) => file.name).sort(), [
+      '00000.jpg', '00001.jpg',
+    ])
     assert.isFalse(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
   } finally {
     newPage.mock.restore()
     saveCookie.mock.restore()
     toomicsBrowser.clear_buffs()
-    fs.rmSync(mangaFolder, { recursive: true, force: true })
+    fs.rmSync(root, { recursive: true, force: true })
   }
 })
