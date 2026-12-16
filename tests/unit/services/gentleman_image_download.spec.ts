@@ -41,7 +41,6 @@ test.group('Gentleman image download', (group) => {
         detailPageDelayMaxMs: 0,
         challengeRetryDelayMs: 0,
         detailPageRetry: 3,
-        detailImageBufferTimeoutMs: 0,
       },
     })
     gentlemanBrowser.clear_buffs()
@@ -55,17 +54,17 @@ test.group('Gentleman image download', (group) => {
     fs.rmSync(root, { recursive: true, force: true })
   })
 
-  test('captures signed originals only from whitelisted detail pages', async ({ assert }) => {
+  test('blocks detail images but allows top-level navigation to the signed original', async ({ assert }) => {
     const thumbnailUrl = 'https://t5.qy0.ru/data/t/1/1/thumb.jpg'
     const unsignedImageUrl = 'https://img5.qy0.ru/data/1/1/001.jpg'
     const originalImageUrl = 'https://img5.qy0.ru/data/1/1/001.jpg?verify=signed'
 
-    const makeRequest = (url: string) => {
+    const makeRequest = (url: string, resourceType = 'image') => {
       let aborted = 0
       let continued = 0
       return {
         request: {
-          resourceType: () => 'image',
+          resourceType: () => resourceType,
           url: () => url,
           abort: async () => {
             aborted++
@@ -79,52 +78,15 @@ test.group('Gentleman image download', (group) => {
     }
 
     gentlemanBrowser.set_image_capture_mode('none')
-    const listThumbnail = makeRequest(thumbnailUrl)
-    await (gentlemanBrowser as any).handleRequest({}, listThumbnail.request)
-    assert.deepEqual(listThumbnail.counts(), { aborted: 1, continued: 0 })
-
-    gentlemanBrowser.set_image_capture_mode('original-only')
-    const blockedOriginal = makeRequest(originalImageUrl)
-    await (gentlemanBrowser as any).handleRequest({}, blockedOriginal.request)
-    assert.deepEqual(blockedOriginal.counts(), { aborted: 1, continued: 0 })
-
-    const detailPage = {} as any
-    gentlemanBrowser.allow_image_page(detailPage)
-    const detailThumbnail = makeRequest(thumbnailUrl)
-    const unsignedImage = makeRequest(unsignedImageUrl)
-    const signedOriginal = makeRequest(originalImageUrl)
-    await (gentlemanBrowser as any).handleRequest(detailPage, detailThumbnail.request)
-    await (gentlemanBrowser as any).handleRequest(detailPage, unsignedImage.request)
-    await (gentlemanBrowser as any).handleRequest(detailPage, signedOriginal.request)
-
-    assert.deepEqual(detailThumbnail.counts(), { aborted: 1, continued: 0 })
-    assert.deepEqual(unsignedImage.counts(), { aborted: 1, continued: 0 })
-    assert.deepEqual(signedOriginal.counts(), { aborted: 0, continued: 1 })
-
-    let bufferReads = 0
-    const makeResponse = (url: string) => ({
-      url: () => url,
-      headers: () => ({ 'content-type': 'image/jpeg' }),
-      request: () => ({ resourceType: () => 'image' }),
-      buffer: async () => {
-        bufferReads++
-        return Buffer.from('signed-original')
-      },
-    })
-
-    await (gentlemanBrowser as any).handleImageResponse({}, makeResponse(originalImageUrl))
-    await (gentlemanBrowser as any).handleImageResponse(detailPage, makeResponse(thumbnailUrl))
-    await (gentlemanBrowser as any).handleImageResponse(detailPage, makeResponse(unsignedImageUrl))
-    await (gentlemanBrowser as any).handleImageResponse(detailPage, makeResponse(originalImageUrl))
-
-    assert.equal(bufferReads, 1)
-    assert.equal(
-      gentlemanBrowser.take_image_buffer(originalImageUrl)?.toString(),
-      'signed-original'
-    )
-    assert.isNull(gentlemanBrowser.take_image_buffer(thumbnailUrl))
-    assert.isNull(gentlemanBrowser.take_image_buffer(unsignedImageUrl))
-    gentlemanBrowser.remove_image_page(detailPage)
+    const page = {}
+    for (const url of [thumbnailUrl, unsignedImageUrl, originalImageUrl]) {
+      const image = makeRequest(url)
+      await (gentlemanBrowser as any).handleRequest(page, image.request)
+      assert.deepEqual(image.counts(), { aborted: 1, continued: 0 })
+    }
+    const originalNavigation = makeRequest(originalImageUrl, 'document')
+    await (gentlemanBrowser as any).handleRequest(page, originalNavigation.request)
+    assert.deepEqual(originalNavigation.counts(), { aborted: 0, continued: 1 })
   })
 
   test('extracts the signed original image URL from the saved detail page', ({ assert }) => {
@@ -195,8 +157,19 @@ test.group('Gentleman image download', (group) => {
     const nextChapterPageUrl = 'https://www.wnacg.ru/photos-index-page-2-aid-1.html'
     const firstViewUrl = 'https://www.wnacg.ru/photos-view-id-11.html'
     const secondViewUrl = 'https://www.wnacg.ru/photos-view-id-12.html'
+    const firstImageUrl = 'https://img5.qy0.ru/data/1/1/001.jpg?verify=111--first'
+    const secondImageUrl = 'https://img5.qy0.ru/data/1/1/002.jpg?verify=222--second'
+    const detailImages = new Map([
+      [firstViewUrl, firstImageUrl],
+      [secondViewUrl, secondImageUrl],
+    ])
+    const images = new Map([
+      [firstImageUrl, pageBuffer('first')],
+      [secondImageUrl, pageBuffer('second')],
+    ])
     const listPageUrls: string[] = []
     const detailPageUrls: string[] = []
+    const blockedImageUrls: string[] = []
     const originalNewPage = gentlemanBrowser.new_page
     let createdPages = 0
     let closedPages = 0
@@ -227,24 +200,31 @@ test.group('Gentleman image download', (group) => {
           currentUrl = url
           if (pageKind === 'list') listPageUrls.push(url)
           else detailPageUrls.push(url)
+          const image = images.get(url)
+          if (image) {
+            return {
+              status: () => 200,
+              headers: () => ({ 'content-type': 'image/jpeg' }),
+              buffer: async () => image,
+            }
+          }
           return { status: () => 200 }
         },
         content: async () => {
-          const html = pages.get(currentUrl) || ''
-          if (currentUrl === firstViewUrl) {
-            ;(gentlemanBrowser as any).rememberImageBuffer(
-              'https://img5.qy0.ru/data/1/1/001.jpg?verify=111--first',
-              pageBuffer('first')
-            )
+          const imageUrl = detailImages.get(currentUrl)
+          if (imageUrl) {
+            await (gentlemanBrowser as any).handleRequest({}, {
+              resourceType: () => 'image',
+              url: () => imageUrl,
+              abort: async () => {
+                blockedImageUrls.push(imageUrl)
+              },
+              continue: async () => {},
+            })
           }
-          if (currentUrl === secondViewUrl) {
-            ;(gentlemanBrowser as any).rememberImageBuffer(
-              'https://img5.qy0.ru/data/1/1/002.jpg?verify=222--second',
-              pageBuffer('second')
-            )
-          }
-          return html
+          return pages.get(currentUrl) || ''
         },
+        setCacheEnabled: async () => {},
         title: async () => 'image detail',
         close: async () => {
           closedPages++
@@ -264,13 +244,11 @@ test.group('Gentleman image download', (group) => {
     }
 
     assert.deepEqual(listPageUrls, [chapterUrl, nextChapterPageUrl])
-    assert.deepEqual(detailPageUrls, [firstViewUrl, secondViewUrl])
+    assert.deepEqual(detailPageUrls, [firstViewUrl, firstImageUrl, secondViewUrl, secondImageUrl])
+    assert.deepEqual(blockedImageUrls, [firstImageUrl, secondImageUrl])
     assert.equal(createdPages, 2)
     assert.equal(closedPages, 2)
-    assert.deepEqual(chapter.images, [
-      'https://img5.qy0.ru/data/1/1/001.jpg?verify=111--first',
-      'https://img5.qy0.ru/data/1/1/002.jpg?verify=222--second',
-    ])
+    assert.deepEqual(chapter.images, [firstImageUrl, secondImageUrl])
     assert.deepEqual(fs.readFileSync(path.join(chapterPath, '001.jpg')), pageBuffer('first'))
     assert.deepEqual(fs.readFileSync(path.join(chapterPath, '002.jpg')), pageBuffer('second'))
     assert.isFalse(fs.existsSync(path.join(chapterPath, 'old.jpg')))
@@ -285,12 +263,9 @@ test.group('Gentleman image download', (group) => {
       fs.readFileSync(path.join(organizePath, 'Detail Page Test', '.smanga', 'meta.json'), 'utf-8')
     )
     assert.deepEqual(archivedMetadata.chapters, metadata.chapters)
-    assert.isNull(
-      gentlemanBrowser.take_image_buffer('https://img5.qy0.ru/data/1/1/002.jpg?verify=222--second')
-    )
   })
 
-  test('directly reads the signed image when the response listener misses its buffer', async ({
+  test('directly reads the signed image with the detail page as referer', async ({
     assert,
   }) => {
     const service = new Gentleman({
@@ -372,7 +347,7 @@ test.group('Gentleman image download', (group) => {
     })
     const originalNewPage = gentlemanBrowser.new_page
     const detailPageIds: number[] = []
-    const allowedRequestPageIds: number[] = []
+    const originalPageIds: number[] = []
     const closedPageIds: number[] = []
     let createdPages = 0
 
@@ -384,25 +359,22 @@ test.group('Gentleman image download', (group) => {
       viewUrl: string
     ) => {
       const index = viewUrls.indexOf(viewUrl)
-      const imageUrl = imageUrls[index]
       detailPageIds.push(page.id)
-      await (gentlemanBrowser as any).handleRequest(page, {
-        resourceType: () => 'image',
-        url: () => imageUrl,
-        abort: async () => {
-          throw new Error(`detail page ${page.id} was not whitelisted`)
-        },
-        continue: async () => {
-          allowedRequestPageIds.push(page.id)
-        },
-      })
-      ;(gentlemanBrowser as any).rememberImageBuffer(imageUrl, pageBuffer(`image-${index + 1}`))
-      return imageUrl
+      return imageUrls[index]
     }
     gentlemanBrowser.new_page = async () => {
       const id = ++createdPages
       return {
         id,
+        setCacheEnabled: async () => {},
+        goto: async (url: string) => {
+          originalPageIds.push(id)
+          return {
+            status: () => 200,
+            headers: () => ({ 'content-type': 'image/jpeg' }),
+            buffer: async () => pageBuffer(url),
+          }
+        },
         close: async () => {
           closedPageIds.push(id)
         },
@@ -422,7 +394,7 @@ test.group('Gentleman image download', (group) => {
     }
 
     assert.deepEqual(detailPageIds, [...Array(58).fill(1), 2])
-    assert.deepEqual(allowedRequestPageIds, detailPageIds)
+    assert.deepEqual(originalPageIds, detailPageIds)
     assert.equal(createdPages, 2)
     assert.deepEqual(closedPageIds, [1, 2])
     assert.lengthOf(chapter.images, 59)
@@ -637,21 +609,13 @@ test.group('Gentleman image download', (group) => {
             return {
               status: () => 200,
               headers: () => ({ 'content-type': 'image/jpeg' }),
-              buffer: async () => smallPage,
+              buffer: async () => (healthy ? repairedPage : smallPage),
             }
           }
           if (pageKind === 'detail') detailPageUrls.push(url)
           return { status: () => 200 }
         },
-        content: async () => {
-          if (currentUrl === secondViewUrl) {
-            ;(gentlemanBrowser as any).rememberImageBuffer(
-              secondImageUrl,
-              healthy ? repairedPage : smallPage
-            )
-          }
-          return pages.get(currentUrl) || ''
-        },
+        content: async () => pages.get(currentUrl) || '',
         title: async () => 'resume test',
         setCacheEnabled: async () => {},
         close: async () => {},
@@ -688,7 +652,7 @@ test.group('Gentleman image download', (group) => {
     }
 
     assert.deepEqual(detailPageUrls, [secondViewUrl, secondViewUrl])
-    assert.deepEqual(directRequests, [secondImageUrl])
+    assert.deepEqual(directRequests, [secondImageUrl, secondImageUrl])
     assert.deepEqual(fs.readFileSync(path.join(chapterPath, '091.jpg')), cachedPage)
     assert.deepEqual(fs.readFileSync(path.join(chapterPath, '092.jpg')), repairedPage)
     assert.isFalse(fs.existsSync(path.join(chapterPath, '099.jpg')))
@@ -735,25 +699,28 @@ test.group('Gentleman image download', (group) => {
       chapterName: string,
       pageUrl: string,
       attempt: number,
-      imageCaptureMode: string,
       pageType: string
     ) => {
       restartCalls++
       assert.equal(chapterName, chapter.name)
       assert.equal(pageUrl, viewUrl)
       assert.equal(attempt, 1)
-      assert.equal(imageCaptureMode, 'original-only')
       assert.equal(pageType, '图片详情页')
 
       return {
-        goto: async () => {
+        goto: async (url: string) => {
+          if (url === imageUrl) {
+            return {
+              status: () => 200,
+              headers: () => ({ 'content-type': 'image/jpeg' }),
+              buffer: async () => pageBuffer('recovered-image'),
+            }
+          }
           restartedPageAttempts++
           return { status: () => 200 }
         },
-        content: async () => {
-          ;(gentlemanBrowser as any).rememberImageBuffer(imageUrl, pageBuffer('recovered-image'))
-          return `<img id="picarea" src="${imageUrl}">`
-        },
+        content: async () => `<img id="picarea" src="${imageUrl}">`,
+        setCacheEnabled: async () => {},
         title: async () => 'recovered',
         close: async () => {},
       } as any
@@ -795,7 +762,6 @@ test.group('Gentleman image download', (group) => {
         if (attempt === 1) return '<html><body>正在进行安全验证 Ray ID: test</body></html>'
 
         const imageUrl = 'https://img5.qy0.ru/data/1/1/001.jpg?verify=retry-ok'
-        ;(gentlemanBrowser as any).rememberImageBuffer(imageUrl, Buffer.from('retry-buffer'))
         return `<img id="picarea" src="${imageUrl}">`
       },
       title: async () => (attempt === 1 ? '请稍候…' : '001'),

@@ -70,7 +70,6 @@ type ChapterPageProgress = {
 }
 
 type GentlemanPage = NonNullable<Awaited<ReturnType<typeof gentlemanBrowser.new_page>>>
-type GentlemanImageCaptureMode = 'all' | 'none' | 'original-only'
 
 const chapterProgressFileName = '.gentleman-progress.jsonl'
 const chapterPageProgressFileName = '.gentleman-pages.jsonl'
@@ -612,24 +611,6 @@ export default class Gentleman {
     return this.absolute_url(rawImageUrl, viewUrl)
   }
 
-  /** 等待浏览器的异步 response 监听器把 #picarea 原图写入内存缓存。 */
-  private async wait_for_image_buffer(imageUrl: string): Promise<boolean> {
-    const configuredTimeout = Number(this.config.detailImageBufferTimeoutMs ?? 5_000)
-    const configuredPollInterval = Number(this.config.detailImageBufferPollIntervalMs ?? 100)
-    const timeout = Number.isFinite(configuredTimeout) ? Math.max(0, configuredTimeout) : 5_000
-    const pollInterval = Number.isFinite(configuredPollInterval)
-      ? Math.max(1, configuredPollInterval)
-      : 100
-    const attempts = Math.ceil(timeout / pollInterval)
-
-    for (let attempt = 0; attempt <= attempts; attempt++) {
-      if (gentlemanBrowser.buffs[imageUrl]?.length) return true
-      if (attempt < attempts) await this.wait(pollInterval)
-    }
-
-    return false
-  }
-
   /** 读取已完成的章节分页；只接受从第一页开始连续、URL 能首尾衔接的记录。 */
   private read_chapter_page_progress(progressPath: string, chapterUrl: string) {
     const visitedPages = new Set<string>()
@@ -729,7 +710,6 @@ export default class Gentleman {
     chapterName: string,
     pageUrl: string,
     restartAttempt: number,
-    imageCaptureMode: GentlemanImageCaptureMode = 'none',
     pageType = '章节分页'
   ): Promise<GentlemanPage> {
     await this.close_gentleman_browser_forcefully()
@@ -740,7 +720,7 @@ export default class Gentleman {
       : 3_000
     if (restartDelay > 0) await this.wait(restartDelay)
 
-    gentlemanBrowser.set_image_capture_mode(imageCaptureMode)
+    gentlemanBrowser.set_image_capture_mode('none')
     await gentlemanBrowser.ensureBrowser()
     const page = await gentlemanBrowser.new_page()
     if (!page) throw new Error(`${chapterName} 浏览器重启后无法创建${pageType}页签`)
@@ -751,7 +731,7 @@ export default class Gentleman {
 
   /**
    * 复用同一个页签循环读取章节分页，避免超大合并章节不断创建、销毁 Chromium Target。
-   * 这里只保留体积很小的详情页 URL；列表页产生的缩略图 buffer 会在页签关闭后清空。
+   * 禁用缩略图加载，只保留体积很小的详情页 URL。
    */
   private async get_chapter_view_urls(
     chapter: ChapterInfo,
@@ -892,11 +872,7 @@ export default class Gentleman {
     return ''
   }
 
-  /**
-   * 优先使用 response 监听器捕获的原图；监听器偶发漏存时，在同一浏览器页签中
-   * 禁用缓存并直接访问已解析的签名 URL。这条兜底链路仍使用 Chromium 的 Cookie、
-   * 代理和 TLS 环境，但不依赖异步 response 事件能否成功写入 buffs。
-   */
+  /** 复用详情页页签，带详情页 Referer 访问签名 URL 并读取原图响应。 */
   private async get_detail_image_buffer(
     page: GentlemanPage,
     chapter: ChapterInfo,
@@ -904,20 +880,11 @@ export default class Gentleman {
     imageUrl: string,
     minimumBytes = 1
   ): Promise<Buffer> {
-    await this.wait_for_image_buffer(imageUrl)
-    const capturedBuffer = this.take_image_buffer(imageUrl)
-    if (capturedBuffer && capturedBuffer.length >= minimumBytes) return capturedBuffer
-
     const configuredRetry = Number(this.config.detailImageDirectRetry ?? 3)
     const retry = Number.isFinite(configuredRetry) ? Math.max(1, Math.floor(configuredRetry)) : 3
     const configuredDelay = Number(this.config.detailImageDirectRetryDelayMs ?? 1_000)
     const retryDelay = Number.isFinite(configuredDelay) ? Math.max(0, configuredDelay) : 1_000
     let lastError: unknown = null
-
-    const cacheProblem = capturedBuffer?.length
-      ? `缓存原图不足 ${minimumBytes} 字节`
-      : '原图响应缓存未命中'
-    write_log(`[gentleman] ${chapter.name} ${cacheProblem}，改用浏览器直接读取: ${viewUrl}`)
 
     for (let attempt = 1; attempt <= retry; attempt++) {
       try {
@@ -990,15 +957,6 @@ export default class Gentleman {
     fs.appendFileSync(progressPath, `${JSON.stringify(record)}\n`, 'utf-8')
   }
 
-  /** 从 Gentleman 图片缓存中取出原图，兼容 URL 中空格被浏览器编码的情况。 */
-  private take_image_buffer(imageUrl: string): Buffer | null {
-    const encodedImageUrl = imageUrl.replace(/ /g, '%20')
-    return (
-      gentlemanBrowser.take_image_buffer(imageUrl) ||
-      (encodedImageUrl !== imageUrl ? gentlemanBrowser.take_image_buffer(encodedImageUrl) : null)
-    )
-  }
-
   /** 文件名冲突时增加稳定的顺序前缀，避免合并章节的同名图片互相覆盖。 */
   private get_unique_image_file_name(
     imageUrl: string,
@@ -1067,11 +1025,10 @@ export default class Gentleman {
       ? Math.max(1, configuredRestartLimit)
       : 3
 
-    gentlemanBrowser.set_image_capture_mode('original-only')
+    gentlemanBrowser.set_image_capture_mode('none')
     try {
       page = await gentlemanBrowser.new_page()
       if (!page) throw new Error(`${item.name} 无法创建图片详情页页签`)
-      gentlemanBrowser.allow_image_page(page)
 
       for (let index = 0; index < viewUrls.length; index++) {
         const viewUrl = viewUrls[index]
@@ -1086,18 +1043,15 @@ export default class Gentleman {
 
         if (requestedCount > 0) await this.wait_before_detail_page()
         requestedCount++
-        gentlemanBrowser.clear_buffs()
 
         this.onProgress?.message(`正在下载章节: ${item.name} (${index + 1}/${viewUrls.length})`)
         let imageUrl = ''
         let restartAttempt = 0
         while (true) {
           if (detailPageLoadCount >= maxLoadsPerTab) {
-            if (page) gentlemanBrowser.remove_image_page(page)
             await page?.close().catch(() => {})
             page = await gentlemanBrowser.new_page()
             if (!page) throw new Error(`${item.name} 无法创建新的图片详情页页签`)
-            gentlemanBrowser.allow_image_page(page)
 
             detailPageLoadCount = 0
             write_log(
@@ -1116,7 +1070,6 @@ export default class Gentleman {
               write_log(
                 `[gentleman] ${item.name} 第${index + 1}/${viewUrls.length}张连续重启 ${restartLimit} 次仍失败`
               )
-              gentlemanBrowser.remove_image_page(page)
               page = null
               await this.close_gentleman_browser_forcefully()
               throw new ChapterSourceError(`${item.name} 图片详情页无法加载: ${viewUrl}，${error}`, {
@@ -1128,16 +1081,13 @@ export default class Gentleman {
             write_log(
               `[gentleman] ${item.name} 第${index + 1}/${viewUrls.length}张详情页导航异常，关闭并重启浏览器 (${restartAttempt}/${restartLimit})`
             )
-            gentlemanBrowser.remove_image_page(page)
             page = null
             page = await this.restart_gentleman_browser(
               item.name,
               viewUrl,
               restartAttempt,
-              'original-only',
               '图片详情页'
             )
-            gentlemanBrowser.allow_image_page(page)
             detailPageLoadCount = 0
           }
         }
@@ -1156,14 +1106,9 @@ export default class Gentleman {
         item.images.push(imageUrl)
         successCount++
         this.onProgress?.subProgress?.(index + 1, viewUrls.length)
-
-        // 页面中还可能有下一张预加载图；当前原图写盘后全部释放。
-        gentlemanBrowser.clear_buffs()
       }
     } finally {
-      if (page) gentlemanBrowser.remove_image_page(page)
       await page?.close().catch(() => {})
-      gentlemanBrowser.clear_buffs()
       gentlemanBrowser.set_image_capture_mode('all')
     }
 
