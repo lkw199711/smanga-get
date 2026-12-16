@@ -55,6 +55,9 @@ import RemoveDuplicates from '#services/remove-duplicates'
 import { delay, get_config } from '#utils/index'
 import { mangaTask } from '#api/task'
 import { ensureMangaIndexSchema } from '#services/manga_index'
+import { importConfiguredChapterRepairs } from '#services/chapter-repair-download'
+import { importLegacySubscriptions } from '#api/subsribe'
+import { importLegacyCatalog } from '#services/source-manga-catalog'
 
 const isTestEnvironment = process.env.NODE_ENV === 'test'
 
@@ -62,6 +65,16 @@ if (!isTestEnvironment) {
 
 // 先创建配置目录和默认配置文件，防止首次启动空指针
 create_config()
+for (const importData of [importLegacySubscriptions, () => importLegacyCatalog('toomics'), () => importLegacyCatalog('omegascans')]) {
+  try {
+    importData()
+  } catch (error) {
+    console.error('[kernel] subscription or catalog import failed:', error)
+  }
+}
+void importConfiguredChapterRepairs().catch((error) => {
+  console.error('[kernel] chapter repair import failed:', error)
+})
 
 // 启动时主动初始化漫画索引数据库表，确保 manga_results / manga_chapters 表就绪
 try {

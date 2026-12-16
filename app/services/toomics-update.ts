@@ -5,16 +5,15 @@
  *       将扫描到的漫画加入下载任务队列。
  *
  * 与 toomics-all 的区别：
- *   - toomics-all：扫描全站排行榜，写入 JSON + 缓存封面
- *   - toomics-update：仅扫描连载更新列表，直接加入任务队列（不写 JSON）
+ *   - toomics-all：扫描全站排行榜并缓存封面
+ *   - toomics-update：仅同步连载更新列表
  */
 
 import fs from 'node:fs'
 import path from 'node:path'
 import { toomicsBrowser } from '#api/browser'
-import { mangaTask } from '#api/task'
-import { write_log, get_config, make_can_be_floder, delay, dataRoot } from '#utils/index'
-import { hasChapterUpdate } from '../../start/init.js'
+import { write_log, get_config, delay, dataRoot } from '#utils/index'
+import { publishToomicsScan } from '#services/toomics-catalog-scan'
 import type { Page } from 'rebrowser-puppeteer'
 
 /** 从列表页解析出的单部漫画信息（与 toomics-all.ts 保持一致） */
@@ -85,16 +84,7 @@ export default class ToomicsDayUpdate {
           write_log('[toomics update] 当日快照为空（上次扫描失败），删除并重新扫描')
         } else {
           mangas.sort(() => Math.random() - 0.5)
-          for (const manga of mangas) {
-            // 入队前比对本地章节数，无更新则跳过不入队
-            if (manga.chapterCount != null && manga.chapterCount > 0) {
-              const folderName = make_can_be_floder(manga.name)
-              if (!hasChapterUpdate(folderName, manga.chapterCount, manga.website, manga.url)) {
-                continue
-              }
-            }
-            mangaTask.add(manga)
-          }
+          publishToomicsScan(mangas, this.langTag, fs.statSync(snapshotFile).mtime.toISOString(), get_config('toomics')?.coverCache)
           write_log(`[toomics update] 使用当日快照，${mangas.length} 部漫画（跳过浏览器扫描）`)
           return
         }
@@ -154,15 +144,7 @@ export default class ToomicsDayUpdate {
 
       // Step 6: 随机打乱顺序后加入下载队列（入队前比对本地章节数）
       mangas.sort(() => Math.random() - 0.5)
-      for (const manga of mangas) {
-        if (manga.chapterCount != null && manga.chapterCount > 0) {
-          const folderName = make_can_be_floder(manga.name)
-          if (!hasChapterUpdate(folderName, manga.chapterCount, manga.website, manga.url)) {
-            continue
-          }
-        }
-        mangaTask.add(manga)
-      }
+      publishToomicsScan(mangas, this.langTag, fs.statSync(snapshotFile).mtime.toISOString(), get_config('toomics')?.coverCache)
 
       write_log(`[toomics update] 扫描完成，${mangas.length} 部漫画，快照已保存`)
     } finally {

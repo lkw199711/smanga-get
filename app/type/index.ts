@@ -22,7 +22,12 @@ type commandType = {
   command: string
 }
 
-type taskType = subsribeType
+type ChapterRepairSelection = { name: string; backupId: string }
+
+type taskType = subsribeType & {
+  fromCatalogScan?: true
+  repairSelection?: ChapterRepairSelection[]
+}
 
 type taskProgressType = {
   percent: number
@@ -44,4 +49,4 @@ type runningTaskType = {
   error?: string
 }
 
-export type { subsribeType, taskType, taskProgressType, runningTaskType }
+export type { ChapterRepairSelection, subsribeType, taskType, taskProgressType, runningTaskType }

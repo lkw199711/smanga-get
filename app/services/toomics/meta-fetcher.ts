@@ -11,7 +11,8 @@
 
 import * as fs from 'fs'
 import path from 'path'
-import { delay, make_can_be_floder, read_json, write_log, dataRoot, TaskSkipError } from '#utils/index'
+import { delay, get_config, make_can_be_floder, write_log, dataRoot, TaskSkipError } from '#utils/index'
+import { cachedToomicsCover, getCatalogManga } from '#services/source-manga-catalog'
 import { humanScroll } from '#utils/human'
 import { preserveChapterImageCounts, writeMangaMetadata } from '#utils/chapter-meta'
 import { toomicsBrowser } from '#api/browser'
@@ -29,7 +30,7 @@ export interface ToomicsMeta {
   bannerBackground: string // 横幅背景图 URL
   publishDate?: string     // 最新章节发布日期
   chapters?: ToomicsChapter[] // 章节列表快照
-  covers?: string[]        // 历史封面 URL 集合（来自 toomics-all.json）
+  covers?: string[]        // 历史封面 URL 集合（来自漫画目录）
   banners?: string[]       // 历史横幅图片 URL 合集（meta.json 自维护）
   bannerBackgrounds?: string[] // 历史横幅背景图 URL 合集（meta.json 自维护）
 }
@@ -241,19 +242,13 @@ export class ToomicsMetaFetcher {
    * 将元数据（封面、banner、章节封面等）写入磁盘
    *
    * 写入逻辑：
-   *   - 从 toomics-all.json 获取历史封面集合（covers），补充到 .smanga 目录
+   *   - 从 SQLite 漫画目录获取历史封面，补充到 .smanga 目录
    *   - 从旧 meta.json 读取历史 banner/bannerBackground，与新值合并
    *   - 检测章节数变化，标记 metaUpdate=true 触发 meta.json 重写
    *   - 写入 cover*.jpg、banner*.jpg、bannerBackground*.jpg、章节封面
    */
   private async downloadMeta(): Promise<void> {
-    // 从全站扫描 JSON 中获取历史封面数据
-    let homeMeta: any = null
-    const allJsonPath = path.join(dataRoot, 'data/toomics-all.json')
-    if (fs.existsSync(allJsonPath)) {
-      const json = read_json(allJsonPath)
-      homeMeta = json.find((m: any) => Number(m.id) === this.mangaId) || null
-    }
+    const homeMeta = getCatalogManga('toomics', this.mangaId, this.langTag)
 
     // 创建元数据和漫画目录
     if (!fs.existsSync(this.metaFolder))
@@ -278,19 +273,20 @@ export class ToomicsMetaFetcher {
     }
 
     // ---- 封面历史保留 ----
-    // 来源：toomics-all.json 的全站扫描累积的 covers 数组
     if (homeMeta) {
+      const covers = Array.isArray(homeMeta.payload.covers)
+        ? homeMeta.payload.covers.filter((cover): cover is string => typeof cover === 'string')
+        : []
       // 写入最新封面（overwrite=true，确保 cover.jpg 始终是最新的）
-      this.downloadCover(homeMeta.cover, path.join(this.metaFolder, 'cover.jpg'), true)
+      if (homeMeta.cover) this.downloadCover(homeMeta.cover, path.join(this.metaFolder, 'cover.jpg'), true)
 
       // 写入历史封面（overwrite=false，已有则跳过，避免重复IO）
-      homeMeta.covers.forEach((cover: string, index: number) => {
+      covers.forEach((cover, index) => {
         this.downloadCover(cover, path.join(this.metaFolder, `cover${index}.jpg`))
       })
 
-      // 若 toomics-all.json 中的 covers 比旧 meta 多，更新 meta.covers 并标记重写
-      if (homeMeta.covers.length > (this.meta?.covers?.length ?? 0)) {
-        if (this.meta) this.meta.covers = homeMeta.covers
+      if (covers.length > (this.meta?.covers?.length ?? 0)) {
+        if (this.meta) this.meta.covers = covers
         this.metaUpdate = true
       }
     }
@@ -400,23 +396,19 @@ export class ToomicsMetaFetcher {
   /**
    * 从本地缓存目录复制封面图片到元数据目录
    *
-   * 图片来源：toomics-all 全站扫描时缓存的封面（coverCache/{mangaId}-{filename}）
+   * 图片来源：toomics-all 扫描时保存的本地封面。
    *
    * @param url       封面原始 URL（用于拼接缓存文件名）
    * @param localPath 目标保存路径
    * @param overWrite 是否覆盖已有文件
    */
   private downloadCover(url: string, localPath: string, overWrite = false): void {
-    const imageName = url.split('/').pop()
-    if (!imageName) return
-
     if (!overWrite && fs.existsSync(localPath)) return
 
-    const imagePath = `${this.config.coverCache}/${this.mangaId}-${imageName}`
-    if (!fs.existsSync(imagePath)) {
-      console.error('封面图片不存在，请检查全部漫画获取程序', imagePath)
-      return
-    }
+    const sharedCache = get_config('toomics')?.coverCache || path.join(dataRoot, 'data', 'toomics-covers')
+    const imagePath = cachedToomicsCover(sharedCache, this.langTag, this.mangaId, url) ??
+      cachedToomicsCover(this.config.coverCache, this.langTag, this.mangaId, url)
+    if (!imagePath) return
 
     const stat = fs.statSync(imagePath)
     if (stat.size < 1000) {

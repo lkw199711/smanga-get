@@ -1,9 +1,10 @@
 import { read_json, write_log, make_can_be_floder, get_config, dataRoot } from '#utils/index'
 import { omegascansBrowser } from '#api/browser'
 import { mangaTask } from '#api/task'
-import fs, { writeFileSync } from 'node:fs'
+import fs from 'node:fs'
 import path from 'node:path'
 import { countHandledOmegaChapters } from '#services/omegascans_local'
+import { saveCatalogScan } from '#services/source-manga-catalog'
 
 export default class OmegaScansUpdate {
   page: any // Puppeteer 页面对象
@@ -65,32 +66,23 @@ export default class OmegaScansUpdate {
       }
     }
 
-    const mangaList = res.data || []
-
-    if (mangaList && mangaList.length > 0) {
-      writeFileSync(`${dataRoot}data/omegascans.json`, JSON.stringify(mangaList, null, 2), 'utf-8')
-    } else {
+    if (!Array.isArray(res?.data) || res.data.length === 0) {
       write_log('[manga update]漫画列表获取失败')
       return
     }
-    // console.log(mangaList.length);
-    // process.exit(0)
+    const mangaList = saveCatalogScan('omegascans', res.data, { observedAt: fs.statSync(snapshotFile).mtime.toISOString() })
     mangaList
-      .filter((manga: any) => {
-        if (manga.status === 'Dropped') return false
-        const mangaName = make_can_be_floder(manga.title)
-        const paidChapters = manga.paid_chapters || []
-        const chaptersCount = manga?.meta?.chapters_count || 0
+      .filter((manga) => {
+        if (manga.status === 'Dropped' || !manga.slug) return false
+        const mangaName = make_can_be_floder(manga.name)
         const mangaFolder = path.join(this.downloadPath, mangaName)
         const mangaCompressFolder = path.join(this.compressPath, mangaName)
         const metaFolder = path.join(mangaFolder, '.smanga')
         const metaFile = path.join(metaFolder, 'meta.json')
 
-        // 计算可下载的章节数
-        manga.chapterCount = chaptersCount - paidChapters.length
         // 入队前比对：本地已下载 >= 可下载章节数 → 无更新，跳过不入队
         const localCount = countHandledOmegaChapters(mangaFolder, mangaCompressFolder)
-        if (localCount >= manga.chapterCount) return
+        if (localCount >= (manga.downloadableChapters ?? 0)) return false
 
         if (fs.existsSync(metaFile)) {
           const oldMeta = read_json(metaFile) || {}
@@ -99,18 +91,17 @@ export default class OmegaScansUpdate {
 
         return true
       })
-      .forEach((manga: any) => {
-        const params = {
+      .forEach((manga) => {
+        mangaTask.enqueueSubscriptionDownload({
           id: manga.id,
-          name: manga.title,
-          url: `https://omegascans.org/comics/${manga.series_slug}`,
-          series_slug: manga.series_slug,
+          name: manga.name,
+          url: manga.url,
+          series_slug: manga.slug,
           status: manga.status,
           website: 'omegascans',
-          chapterCount: manga.chapterCount,
-        }
-        // console.log(params)
-        mangaTask.add(params)
+          fromCatalogScan: true,
+          chapterCount: manga.downloadableChapters,
+        })
       })
   }
 

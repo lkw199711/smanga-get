@@ -1,12 +1,11 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { chapterDownloadSuffix } from '#utils/index'
+import { toomicsLanguage } from '#utils/source-manga-identity'
 import { chapterRepairFolder, findChapterRepairName, hasChapterRepair, pendingChapterRepairs } from '#utils/chapter-repair'
 
 export function resolveToomicsSite(url?: string, language?: string, website?: string): string {
-  const tag =
-    language || url?.match(/\/(sc|tc|en)\//)?.[1] || website?.match(/^toomics-(sc|tc|en)$/)?.[1]
-  return `toomics-${tag === 'sc' || tag === 'en' ? tag : 'tc'}`
+  return `toomics-${toomicsLanguage(url, language, website) ?? 'tc'}`
 }
 
 export function toomicsChapterExists(

@@ -3,10 +3,13 @@ import path from 'node:path'
 import { mock } from 'node:test'
 import { test } from '@japa/runner'
 import { MangaTask, mangaTask } from '#api/task'
+import { chapterRepairStore } from '#services/chapter-repair-store'
 import OmegaScans from '#services/omegascans'
 import OmegaScansUpdate from '#services/omegascans-update'
 import { auditChapterImages } from '#services/image-audit'
 import { readChapterPageFiles } from '#services/chapter-page-audit'
+import { getCatalogManga, saveCatalogScan } from '#services/source-manga-catalog'
+import { subscribe_read, subscribe_write } from '#api/subsribe'
 import { PassThroughScheduler } from '#services/scheduler'
 import { omegascansBrowser } from '#api/browser'
 import {
@@ -16,22 +19,20 @@ import {
 } from '#services/omegascans_local'
 import { getTestDataDir, getTestDataRoot } from '#tests/helpers/test_data_dir'
 import { writeChapterImageCount } from '#utils/chapter-meta'
-import { chapterRepairFolder, hasChapterRepair, markChapterForRepair, pendingChapterRepairs } from '#utils/chapter-repair'
+import { hasChapterRepair, markChapterForRepair, pendingChapterRepairs } from '#utils/chapter-repair'
 import { get_config, set_config } from '#utils/index'
 import { zip_directory } from '#utils/zip'
 
 function unblockOnlyChapter(manga: string) {
-  const folder = path.join(manga, chapterRepairFolder)
-  const [name] = fs.readdirSync(folder)
-  const file = path.join(folder, name)
-  const mark = JSON.parse(fs.readFileSync(file, 'utf-8'))
-  delete mark.blocked
-  fs.writeFileSync(file, JSON.stringify(mark))
+  const store = chapterRepairStore()
+  const [mark] = store.list(manga)
+  store.save(manga, { ...mark, blocked: undefined })
 }
 
 test.group('OmegaScans local chapters', (group) => {
   const root = path.join(getTestDataRoot(), 'unit', 'omegascans-local')
   const downloadPath = path.join(root, 'download')
+  const missingDownloadPath = path.join(root, 'missing-download')
   const compressPath = path.join(root, 'compress')
   const mangaName = 'Test Manga'
   const mangaFolder = path.join(downloadPath, mangaName)
@@ -47,6 +48,12 @@ test.group('OmegaScans local chapters', (group) => {
 
   group.each.teardown(() => {
     if (originalConfig) set_config({ omegascans: originalConfig })
+    const store = chapterRepairStore()
+    for (const library of [downloadPath, missingDownloadPath]) {
+      for (const manga of store.listManga(library)) {
+        for (const { name } of store.list(manga)) store.delete(manga, name)
+      }
+    }
     fs.rmSync(root, { recursive: true, force: true })
   })
 
@@ -132,12 +139,7 @@ test.group('OmegaScans local chapters', (group) => {
     const name = 'Paid Manga'
     const book = path.join(downloadPath, name)
     const archiveBook = path.join(compressPath, name)
-    const catalog = path.join(getTestDataDir(), 'omegascans.json')
-    const subscriptions = path.join(getTestDataDir(), 'subscribe.json')
-    const fixtures = [catalog, subscriptions].map((file) => ({
-      file,
-      previous: fs.existsSync(file) ? fs.readFileSync(file) : undefined,
-    }))
+    const savedSubscriptions = subscribe_read()
     set_config({
       omegascans: {
         ...originalConfig,
@@ -183,13 +185,13 @@ test.group('OmegaScans local chapters', (group) => {
     const subscription = { website: 'omegascans', id: 1, name, chapterCount: 2 }
     const task = () => new OmegaScans(subscription)
     try {
-      fs.writeFileSync(catalog, JSON.stringify([{ id: 1, title: name, series_slug: 'paid-manga' }]))
-      fs.writeFileSync(subscriptions, JSON.stringify([subscription]))
+      saveCatalogScan('omegascans', [{ id: 1, title: name, series_slug: 'paid-manga' }])
+      subscribe_write([subscription])
       await task().start()
       assert.lengthOf(requests, 2)
       assert.isFalse(fs.existsSync(book))
       assert.isFalse(fs.existsSync(archiveBook))
-      assert.deepEqual(JSON.parse(fs.readFileSync(subscriptions, 'utf-8')), [subscription])
+      assert.deepEqual(subscribe_read(), [subscription])
 
       firstPrice = 0
       const download = task()
@@ -206,10 +208,7 @@ test.group('OmegaScans local chapters', (group) => {
       newPage.mock.restore()
       saveCookie.mock.restore()
       ensureBrowser.mock.restore()
-      for (const { file, previous } of fixtures) {
-        if (previous) fs.writeFileSync(file, previous)
-        else fs.rmSync(file, { force: true })
-      }
+      subscribe_write(savedSubscriptions)
     }
   })
 
@@ -477,7 +476,6 @@ test.group('OmegaScans local chapters', (group) => {
   })
 
   test('an empty ZIP can be repaired for Completed and Dropped manga').with(['Completed', 'Dropped']).run(async ({ assert }, status) => {
-    const missingDownloadPath = path.join(root, 'missing-download')
     const book = path.join(missingDownloadPath, mangaName)
     const chapter = { id: 1, name: 'Chapter 195', sourceName: 'Chapter 19.5', slug: 'chapter-19-5', price: 0 }
     const chapterPath = path.join(book, chapter.sourceName)
@@ -528,9 +526,8 @@ test.group('OmegaScans local chapters', (group) => {
       .map((value) => String(value).padStart(2, '0'))
       .join('-')
     const snapshot = path.join(getTestDataDir(), 'snapshots', 'omegascans', `${date}.json`)
-    const catalog = path.join(getTestDataDir(), 'omegascans.json')
     const saved = new Map(
-      [snapshot, catalog].map((file) => [
+      [snapshot].map((file) => [
         file,
         fs.existsSync(file) ? fs.readFileSync(file) : undefined,
       ])
@@ -548,6 +545,7 @@ test.group('OmegaScans local chapters', (group) => {
         ],
       }))
       await new OmegaScansUpdate({}).start()
+      assert.equal(getCatalogManga('omegascans', 2)?.status, 'Dropped')
     } finally {
       add.mock.restore()
       for (const [file, previous] of saved) {

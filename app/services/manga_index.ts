@@ -3,7 +3,7 @@ import path from 'node:path'
 import db from '@adonisjs/lucid/services/db'
 import MangaResult from '#models/manga_result'
 import MangaChapter from '#models/manga_chapter'
-import { get_config } from '#utils/index'
+import { dataRoot, get_config } from '#utils/index'
 
 type JsonRecord = Record<string, any>
 
@@ -373,6 +373,7 @@ function getAllowedRoots() {
 
   addAllowedRoot(roots, config.downloadPath)
   addAllowedRoot(roots, config.compressPath)
+  addAllowedRoot(roots, config.toomics?.coverCache || path.join(dataRoot, 'data', 'toomics-covers'))
 
   const seen = new Set<string>()
   return roots.filter((root) => {

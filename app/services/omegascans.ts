@@ -17,6 +17,7 @@ import {
   hasChapterRepair,
   isUnavailableChapterStatus,
   pendingChapterRepairs,
+  selectedChapterRepairs,
   stopAfterChapterFailure,
 } from '#utils/chapter-repair'
 import {
@@ -28,9 +29,9 @@ import { zip_directory } from '#utils/zip'
 import { publishChapterWithArchives } from './chapter-archive-repair.js'
 import { minimumPageSize } from './chapter-page-audit.js'
 import { get_config, make_can_be_floder } from '#utils/index'
-import { dataRoot } from '#utils/index'
 import fs from 'node:fs'
-import { subscribe_remove } from '#api/subsribe'
+import { subscribe_archive } from '#api/subsribe'
+import { getCatalogManga } from '#services/source-manga-catalog'
 import { tryIndexMangaMetaFile, recordChapterDownload } from '#api/manga'
 import { omegascansBrowser } from '#api/browser'
 import path from 'node:path'
@@ -92,7 +93,7 @@ export default class OmegaScans {
     const repairs = pendingChapterRepairs(this.mangaFolder)
     const hasRepairs = repairs.size > 0
     const repairOnly = this.params.repairOnly === true
-    const readyRepairs = repairOnly ? pendingChapterRepairs(this.mangaFolder, 'ready') : new Set<string>()
+    const readyRepairs = repairOnly ? selectedChapterRepairs(this.mangaFolder, this.params.repairSelection) : new Set<string>()
     if (repairOnly ? readyRepairs.size === 0 : !(await this.check_update())) return
     end_app() // 结束应用
 
@@ -155,11 +156,16 @@ export default class OmegaScans {
       write_log(`[omegascans] ${this.name} 未找到可下载的待修复章节，保留修复标记`)
     }
     const paidCount = chaptersToDownload.length - validChapters.length
+    const canArchiveSubscription = !repairOnly && !hasRepairs && this.meta.finished &&
+      validChapters.length > 0 && chaptersToDownload.length === this.meta.chapters.length
     write_log(
       `[subscribe]${this.name} 章节共 ${chaptersToDownload.length}，付费跳过 ${paidCount}，待下载 ${newChapters.length}，待修复 ${repairChapters.length}`
     )
     this.onProgress?.setTotal(pendingChapters.length)
-    if (pendingChapters.length === 0) return
+    if (pendingChapters.length === 0) {
+      if (canArchiveSubscription) subscribe_archive({ website: this.params.website, id: this.params.id })
+      return
+    }
 
     await this.save_meta()
     // 只为本次真正需要下载的章节补封面，避免遍历历史章节并逐个发起网络请求。
@@ -187,7 +193,7 @@ export default class OmegaScans {
         )
       } catch (error) {
         const chapterName = repairName ?? make_can_be_floder(chapter.name)
-        stopAfterChapterFailure(path.join(this.mangaFolder, chapterName), this.getChapterUrl(chapter), error)
+        stopAfterChapterFailure(path.join(this.mangaFolder, chapterName), this.getChapterUrl(chapter), error, 'omegascans')
       }
       // 已下载章节被跳过时，不入库、不清缓存、不执行章节间延时，直接进入下一话
       if (!downloaded) {
@@ -223,9 +229,8 @@ export default class OmegaScans {
       await this.compress_manga()
     }
 
-    if (!repairOnly && !hasRepairs) {
-      subscribe_remove({ website: this.params.website, id: this.params.id })
-      write_log(`[subscribe]${this.name} 下载完毕, 已移除订阅链接`)
+    if (canArchiveSubscription && downloadedCount === newChapters.length) {
+      subscribe_archive({ website: this.params.website, id: this.params.id })
     }
 
     end_app()
@@ -429,34 +434,25 @@ export default class OmegaScans {
 
   async get_meta() {
     let meta: any = {}
-    const catalog = path.join(dataRoot || '', 'data', 'omegascans.json')
-    let allManga
-    try {
-      allManga = fs.existsSync(catalog) ? read_json(catalog) : []
-    } catch (error) {
-      if (!this.params.repairOnly || !this.params.series_slug) throw error
-      allManga = []
-    }
-    const manga = Array.isArray(allManga) ? allManga.find((item: any) => Number(item.id) === this.id) : undefined
-    const series = manga ?? (this.params.repairOnly && this.params.series_slug
-      ? { id: this.id, title: this.name, series_slug: this.params.series_slug, status: this.params.status }
-      : undefined)
-    if (!series) {
+    const manga = getCatalogManga('omegascans', this.id)
+    const series = manga?.payload
+    const slug = manga?.slug ?? this.params.series_slug
+    if (typeof slug !== 'string' || !/^[\w-]+$/.test(slug)) {
       throw new Error(
-        `未在 omegascans.json 中找到 id=${this.id} 的漫画，请先运行 omegascans-update 任务更新数据`
+        `未在 OmegaScans 目录中找到 id=${this.id} 的漫画链接，请先运行 omegascans-update 更新数据`
       )
     }
 
-    meta.id = series.id
-    meta.title = series.title
-    meta.subTitle = series.alternative_names
-    meta.describe = series.description
-    meta.cover = series.thumbnail
-    meta.imageCount = series.total_views
-    meta.status = series.status
-    meta.finished = series.status === 'Completed'
-    meta.rating = series.rating
-    meta.slug = series.series_slug
+    meta.id = manga?.id ?? this.id
+    meta.title = manga?.name ?? this.name
+    meta.subTitle = series?.alternative_names
+    meta.describe = series?.description
+    meta.cover = series?.thumbnail
+    meta.imageCount = series?.total_views
+    meta.status = manga?.status ?? this.params.status
+    meta.finished = meta.status === 'Completed'
+    meta.rating = series?.rating
+    meta.slug = slug
     /*
                 const mangaPageHtml = await axios.get(`https://omegascans.org/series/${manga.series_slug}`).catch((error: any) => {
                     write_log(`[manga meta]漫画页打开失败 ${manga.title}`);
@@ -465,12 +461,12 @@ export default class OmegaScans {
         */
     await this.page_open()
     await this.page
-      .goto(`https://omegascans.org/series/${series.series_slug}`, {
+      .goto(`https://omegascans.org/series/${slug}`, {
         waitUntil: 'domcontentloaded',
         timeout: 40 * 1000,
       })
       .catch((error: any) => {
-        write_log(`[manga meta]漫画页打开失败 ${series.title}`)
+        write_log(`[manga meta]漫画页打开失败 ${meta.title}`)
         throw error // 重新抛出错误以便上层处理
       })
     const mangaPageHtml = await this.page.content()
@@ -495,13 +491,13 @@ export default class OmegaScans {
                 })
         */
     await this.page_open() // 确保页面已打开
-    const chapterListUrl = `https://api.omegascans.org/chapter/query?page=1&perPage=999&series_id=${series.id}`
+    const chapterListUrl = `https://api.omegascans.org/chapter/query?page=1&perPage=999&series_id=${meta.id}`
     const response = await this.page
       .goto(chapterListUrl, {
         waitUntil: 'domcontentloaded',
       })
       .catch((error: any) => {
-        write_log(`[manga meta]章节列表获取失败 ${series.title}`)
+        write_log(`[manga meta]章节列表获取失败 ${meta.title}`)
         throw error // 重新抛出错误以便上层处理
       })
     await omegascansBrowser.save_cookie()

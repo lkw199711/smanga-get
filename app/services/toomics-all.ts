@@ -3,10 +3,10 @@
  *
  * 功能：访问 Toomics 排行榜页面，通过人类化滚动触发懒加载，
  *       抓取全站漫画列表（名称、封面、简介、章节数等），
- *       将结果合并写入 JSON 文件，并缓存封面图片到本地磁盘。
+ *       将漫画保存到 SQLite 目录，并缓存封面图片到本地磁盘。
  *
  * 数据流向：
- *   Toomics 排行榜页 → 页面 DOM 解析 → toomics-all.json（增量合并）
+ *   Toomics 排行榜页 → 页面 DOM 解析 → SQLite 漫画目录（增量合并）
  *                                     → coverCache 目录（封面图片）
  *                                     → mangaTask 队列（触发后续下载任务）
  */
@@ -14,10 +14,11 @@
 import { toomicsBrowser, toomicsBrowserNoUser, UseBrowser } from '#api/browser'
 import fs from 'fs'
 import path from 'node:path'
-import { delay, get_config, make_can_be_floder, dataRoot, read_json, write_log } from '#utils/index'
-import { hasChapterUpdate } from '../../start/init.js'
+import { delay, get_config, dataRoot, write_log } from '#utils/index'
 import { humanScroll } from '#utils/human'
-import { mangaTask } from '#api/task'
+import { toomicsCoverFile } from '#services/source-manga-catalog'
+import { publishToomicsScan } from '#services/toomics-catalog-scan'
+import { positiveMangaId } from '#utils/source-manga-identity'
 import type { Page } from 'rebrowser-puppeteer'
 
 /** 从排行榜页面解析出的单部漫画信息 */
@@ -39,7 +40,6 @@ interface MangaInfo {
 export default class ToomicsAll {
   private langTag: string = 'tc'            // 语言标签，默认繁体中文
   private coverPath: string = path.join(dataRoot, 'data', 'toomics-covers')  // 封面图片缓存目录
-  private jsonFile: string = path.join(dataRoot, 'data', 'toomics-all.json') // 漫画列表 JSON 文件
   private scrollStep: number = 400          // 人类化滚动步长（像素）
   private scrollDelay: number = 500         // 人类化滚动延迟（毫秒）
   private browser: UseBrowser               // 浏览器实例（根据 nouser 选择有/无用户版本）
@@ -47,10 +47,10 @@ export default class ToomicsAll {
 
   constructor(langTag = 'tc', nouser = false, onProgress?: any) {
     this.langTag = langTag || 'tc'
-    const config = get_config().toomics
+    const config = get_config('toomics') ?? {}
     if (config.scrollStep) this.scrollStep = config.scrollStep
     if (config.scrollDelay) this.scrollDelay = config.scrollDelay
-    this.coverPath = config.coverCache
+    this.coverPath = config.coverCache || this.coverPath
     this.browser = nouser ? toomicsBrowserNoUser : toomicsBrowser
     this.onProgress = onProgress
   }
@@ -63,9 +63,9 @@ export default class ToomicsAll {
    *   2. 打开排行榜页面，切换成人模式
    *   3. 人类化滚动触发懒加载，等待所有图片渲染
    *   4. 从 DOM 中提取漫画列表
-   *   5. 增量合并到本地 JSON 文件
+   *   5. 保存原始快照
    *   6. 将封面图片从浏览器内存 buffer 写入磁盘
-   *   7. 将漫画加入下载任务队列
+   *   7. 更新 SQLite 漫画目录，并按原有条件加入下载队列
    */
   async start() {
     write_log('[toomics all] 开始扫描所有漫画')
@@ -86,16 +86,7 @@ export default class ToomicsAll {
           write_log('[toomics all] 当日快照为空（上次扫描失败），删除并重新扫描')
         } else {
           mangas.sort(() => Math.random() - 0.5)
-          for (const manga of mangas) {
-            // 入队前比对本地章节数，无更新则跳过不入队
-            if (manga.chapterCount != null && manga.chapterCount > 0) {
-              const folderName = make_can_be_floder(manga.name)
-              if (!hasChapterUpdate(folderName, manga.chapterCount, manga.website, manga.url)) {
-                continue
-              }
-            }
-            mangaTask.add(manga)
-          }
+          publishToomicsScan(mangas, this.langTag, fs.statSync(snapshotFile).mtime.toISOString(), this.coverPath)
           write_log(`[toomics all] 使用当日快照，${mangas.length} 部漫画（跳过浏览器扫描）`)
           return
         }
@@ -170,11 +161,8 @@ export default class ToomicsAll {
       }
       fs.writeFileSync(snapshotFile, JSON.stringify(snapshotData, null, 2), 'utf-8')
 
-      // Step 6: 增量合并到本地 JSON，并将漫画加入下载队列
-      this.mergeToJson(mangas)
-
-      // Step 7: 将浏览器内存中的封面图片写入磁盘缓存
       this.saveCovers(mangas)
+      publishToomicsScan(mangas, this.langTag, fs.statSync(snapshotFile).mtime.toISOString(), this.coverPath)
 
       write_log('[toomics all] 扫描完成，快照已保存')
       this.browser.clear_buffs()
@@ -261,7 +249,7 @@ export default class ToomicsAll {
         // 检测完结标记（End 图标或文字）
         const finsihed = /End/.test(li.innerHTML)
         // 章节数：格式通常为 "共 120 话" 或 "120/120"，取最后一个数字
-        let chapterCount = li.querySelector('.section_remai')?.innerText.trim()
+        let chapterCount = li.querySelector('.section_remai')?.innerText.trim() || ''
         chapterCount = chapterCount.split('/')[1] || chapterCount.split('/')[0]
 
         return {
@@ -281,78 +269,24 @@ export default class ToomicsAll {
   }
 
   /**
-   * 将扫描到的漫画列表增量合并到本地 JSON 文件
-   *
-   * 合并策略：
-   *   - 新漫画（id 不存在）→ 直接追加
-   *   - 已有漫画 → 更新字段，同时累积历史封面 URL 到 covers 数组
-   *              （封面 URL 会随时间变化，保留历史便于回退）
-   *
-   * 每条漫画同步加入 mangaTask 下载队列
-   */
-  private mergeToJson(mangas: MangaInfo[]) {
-    let json: MangaInfo[] = []
-    if (fs.existsSync(this.jsonFile)) {
-      json = read_json(this.jsonFile)
-    }
-
-    for (const manga of mangas) {
-      const existingIndex = json.findIndex((old) => Number(old.id) === Number(manga.id))
-
-      if (existingIndex === -1) {
-        // 新漫画，直接追加
-        json.push(manga)
-      } else {
-        // 已有漫画：合并封面历史（累积不重复的封面 URL）
-        const existingCovers = json[existingIndex]?.covers || []
-        if (/^https?:\/\//i.test(manga.cover) && !existingCovers.includes(manga.cover)) {
-          existingCovers.push(manga.cover)
-        }
-        // 过滤掉非 http(s) 协议的无效封面 URL
-        const validCovers = existingCovers.filter((cover: string) => /^https?:\/\//i.test(cover))
-        manga.covers = validCovers
-        json[existingIndex] = manga
-      }
-
-      // 入队前比对本地章节数，无更新则跳过不入队
-      if (manga.chapterCount != null && manga.chapterCount > 0) {
-        const folderName = make_can_be_floder(manga.name)
-        if (!hasChapterUpdate(folderName, manga.chapterCount, manga.website, manga.url)) {
-          continue
-        }
-      }
-
-      // 将漫画加入下载任务队列，由 MangaTask 调度后续章节下载
-      mangaTask.add(manga)
-    }
-
-    fs.writeFileSync(this.jsonFile, JSON.stringify(json, null, 2))
-  }
-
-  /**
    * 将浏览器内存 buffer 中的封面图片写入磁盘缓存
    *
-   * 文件命名规则：{漫画id}-{原始文件名}，如 12345-cover.jpg
+   * 按语言和封面 URL 区分缓存，避免同编号的不同语言作品共用封面。
    *
    * 跳过条件：
    *   - 文件已存在（增量下载，避免重复写入）
    *   - buffer 不存在或体积过小（< 250 字节，可能是占位图或加载失败）
    */
   private saveCovers(mangas: MangaInfo[]) {
-    if (!fs.existsSync(this.coverPath)) {
-      fs.mkdirSync(this.coverPath, { recursive: true })
-    }
-
     for (const manga of mangas) {
-      const coverFile = manga.cover.split('/').pop()
-      const coverPath = `${this.coverPath}/${manga.id}-${coverFile}`
-
-      // 已存在则跳过（增量缓存）
-      if (fs.existsSync(coverPath)) continue
+      const id = positiveMangaId(manga.id)
+      const coverPath = id && manga.cover && toomicsCoverFile(this.coverPath, this.langTag, id, manga.cover)
+      if (!coverPath || fs.existsSync(coverPath)) continue
 
       const buffer = this.browser.buffs[manga.cover]
       // buffer 体积 > 250 字节才视为有效图片（排除占位图/1x1 像素图）
       if (buffer && buffer.length > 250) {
+        fs.mkdirSync(path.dirname(coverPath), { recursive: true })
         fs.writeFileSync(coverPath, buffer)
       } else {
         console.error('没有找到图片', manga.cover)

@@ -20,8 +20,8 @@
 
 import * as fs from 'node:fs'
 import path from 'node:path'
-import { subsribeType } from '#type/index.js'
-import { subscribe_remove } from '#api/subsribe'
+import { taskType } from '#type/index.js'
+import { subscribe_archive } from '#api/subsribe'
 import {
   copy_folder,
   end_app,
@@ -37,6 +37,7 @@ import {
   blockChapterRepair,
   findChapterRepairName,
   pendingChapterRepairs,
+  selectedChapterRepairs,
   stopAfterChapterFailure,
 } from '#utils/chapter-repair'
 import {
@@ -103,7 +104,7 @@ export default class Toomics {
   private pretendNum: number = 0 // 「假装下载」的章节数（每次投骰决定）
   private antiBotConfig: any // 反爬共享配置（来自 toomics 主配置节）
   private mangaDownloadedCount = 0 // 噪声浏览间隔计数器
-  private params: subsribeType
+  private params: taskType
 
   // ── 子模块 ──────────────────────────────────────────────
   private browserSession: ToomicsBrowserSession
@@ -114,7 +115,7 @@ export default class Toomics {
     message: (msg: string) => void
   }
 
-  constructor(params: subsribeType, onProgress?: any) {
+  constructor(params: taskType, onProgress?: any) {
     this.website = resolveToomicsSite(params.url, params.langTag, params.website)
     this.langTag = this.website.slice('toomics-'.length)
 
@@ -172,7 +173,7 @@ export default class Toomics {
   async start() {
     // 前置检查：是否有新章节需要下载
     const repairOnly = this.params.repairOnly === true
-    if (repairOnly ? pendingChapterRepairs(this.mangaPath, 'ready').size === 0 : !this.check_update()) return
+    if (repairOnly ? selectedChapterRepairs(this.mangaPath, this.params.repairSelection).size === 0 : !this.check_update()) return
     const initialRepairs = pendingChapterRepairs(this.mangaPath)
     console.log(`${this.mangaName} 正在分析`)
 
@@ -219,7 +220,7 @@ export default class Toomics {
     const { meta, chapters, mangaName } = await metaFetcher.fetchMeta()
     if (chapters.length === 0) {
       if (repairOnly) {
-        for (const repair of pendingChapterRepairs(this.mangaPath, 'ready')) {
+        for (const repair of selectedChapterRepairs(this.mangaPath, this.params.repairSelection)) {
           blockChapterRepair(path.join(this.mangaPath, repair), '线上章节列表为空')
         }
       }
@@ -243,7 +244,7 @@ export default class Toomics {
 
     // Step 4: 构建章节下载列表（标记已下载的章节）
     const repairs = pendingChapterRepairs(this.mangaPath)
-    const readyRepairs = repairOnly ? pendingChapterRepairs(this.mangaPath, 'ready') : new Set<string>()
+    const readyRepairs = repairOnly ? selectedChapterRepairs(this.mangaPath, this.params.repairSelection) : new Set<string>()
     const hasRepairs = initialRepairs.size > 0 || repairs.size > 0
     const chapterList = this.buildChapterList(repairs)
 
@@ -297,7 +298,7 @@ export default class Toomics {
             writeChapterImageCount(metaFile, chapter.metadata, 'url', count)
           })
         } catch (error) {
-          stopAfterChapterFailure(chapter.downloadPath, chapter.url, error)
+          stopAfterChapterFailure(chapter.downloadPath, chapter.url, error, this.website)
         }
         downloadedCount++
         // 逐章入库：记录本次实际下载的章节
@@ -332,10 +333,10 @@ export default class Toomics {
 
     console.log(`${this.mangaName} 订阅完毕`)
 
-    // Step 6: 完结漫画自动移除订阅
+    // Step 6: 完结漫画归档订阅
     if (!repairOnly && !hasRepairs && this.meta?.finished && chaptersToDownload.length === pendingChapters.length) {
-      subscribe_remove({ website: this.params.website, id: this.mangaId })
-      write_log(`[subscribe] ${this.mangaName} 已移除订阅链接`)
+      subscribe_archive({ website: 'toomics', id: this.mangaId, langTag: this.langTag })
+      write_log(`[subscribe] ${this.mangaName} 完结订阅已归档`)
     }
 
     end_app()

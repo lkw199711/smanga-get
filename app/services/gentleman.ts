@@ -11,8 +11,8 @@
  */
 
 import * as fs from 'fs'
-import { subsribeType } from '#type/index.js'
-import { subscribe_remove } from '#api/subsribe'
+import { taskType } from '#type/index.js'
+import { subscribe_archive } from '#api/subsribe'
 import path from 'path'
 import {
   copy_folder,
@@ -29,6 +29,7 @@ import {
   findChapterRepairName,
   isUnavailableChapterStatus,
   pendingChapterRepairs,
+  selectedChapterRepairs,
   stopAfterChapterFailure,
 } from '#utils/chapter-repair'
 import { publishChapterWithArchives } from './chapter-archive-repair.js'
@@ -94,7 +95,7 @@ export default class Gentleman {
   private metaPath: string = '' // 元数据目录：mangaPath/.smanga（存放封面等）
   private organizeMetaPath: string = '' // 归档元数据目录：organizePath/mangaName/.smanga
   private mangaStatus: string = '' // 漫画状态，检测到「完結」时置为 'finished'
-  private params: subsribeType // 订阅或修复任务参数
+  private params: taskType // 订阅或修复任务参数
 
   // ── 进度回调（可选，由任务调度层注入）────────────────────────
   private onProgress?: {
@@ -108,7 +109,7 @@ export default class Gentleman {
    * @param params     订阅任务参数，包含 id、name、url、chapterCount 等
    * @param onProgress 可选的进度回调，由任务调度层注入
    */
-  constructor(params: subsribeType, onProgress?: any) {
+  constructor(params: taskType, onProgress?: any) {
     const config = get_config('gentleman') || {}
     this.params = params
     this.downloadPath = config?.downloadPath || ''
@@ -161,7 +162,7 @@ export default class Gentleman {
     write_log(`[gentleman] ${this.mangaName} 正在分析`)
     const repairs = pendingChapterRepairs(this.mangaPath)
     const repairOnly = this.params.repairOnly === true
-    const readyRepairs = repairOnly ? pendingChapterRepairs(this.mangaPath, 'ready') : new Set<string>()
+    const readyRepairs = repairOnly ? selectedChapterRepairs(this.mangaPath, this.params.repairSelection) : new Set<string>()
     if (repairOnly && readyRepairs.size === 0) return
     const savedChapters = repairOnly && !this.mangaUrl ? this.params.repairChapters ?? [] : []
 
@@ -229,7 +230,7 @@ export default class Gentleman {
       try {
         await this.download_chapter_images(item, repairName)
       } catch (error) {
-        stopAfterChapterFailure(path.join(this.mangaPath, repairName ?? item.name), item.url, error)
+        stopAfterChapterFailure(path.join(this.mangaPath, repairName ?? item.name), item.url, error, 'gentleman')
       }
       downloadedCount++
       this.onProgress?.report(`${item.name} 下载完成`)
@@ -269,8 +270,8 @@ export default class Gentleman {
 
     // Step 7: 若漫画已完结，从订阅列表中移除（避免重复拉取）
     if (!repairOnly && repairs.size === 0 && this.mangaStatus === 'finished') {
-      subscribe_remove({ website: this.website, id: this.mangaId, name: this.params.name })
-      write_log(`[subscribe]${this.mangaName} 已移除订阅链接`)
+      subscribe_archive({ website: this.website, id: this.mangaId, name: this.params.name, url: this.params.url })
+      write_log(`[subscribe]${this.mangaName} 完结订阅已归档`)
     }
   }
 
@@ -606,8 +607,8 @@ export default class Gentleman {
 
   /** 从图片详情页的 #picarea 中提取带 verify 参数的完整原图地址。 */
   private get_view_image_url(html: string, viewUrl: string): string {
-    const imageTag = html.match(/<img\b(?=[^>]*\bid=["']picarea["'])[^>]*>/i)?.[0] || ''
-    const rawImageUrl = imageTag.match(/\bsrc=["']([^"']+)["']/i)?.[1] || ''
+    const imageTag = html.match(/<img\b(?=[^>]*\sid\s*=\s*["']picarea["'])[^>]*>/i)?.[0] || ''
+    const rawImageUrl = imageTag.match(/\ssrc\s*=\s*["']([^"']+)["']/i)?.[1] || ''
     return this.absolute_url(rawImageUrl, viewUrl)
   }
 
@@ -879,15 +880,23 @@ export default class Gentleman {
     viewUrl: string,
     imageUrl: string,
     minimumBytes = 1
-  ): Promise<Buffer> {
+  ): Promise<{ buffer: Buffer; imageUrl: string }> {
     const configuredRetry = Number(this.config.detailImageDirectRetry ?? 3)
     const retry = Number.isFinite(configuredRetry) ? Math.max(1, Math.floor(configuredRetry)) : 3
     const configuredDelay = Number(this.config.detailImageDirectRetryDelayMs ?? 1_000)
     const retryDelay = Number.isFinite(configuredDelay) ? Math.max(0, configuredDelay) : 1_000
     let lastError: unknown = null
+    let refreshImageUrl = false
 
     for (let attempt = 1; attempt <= retry; attempt++) {
       try {
+        if (refreshImageUrl) {
+          const refreshedUrl = await this.get_detail_image_url(page, chapter, viewUrl)
+          if (!refreshedUrl) throw new Error('重新打开详情页后未找到原图链接')
+          imageUrl = refreshedUrl
+          refreshImageUrl = false
+        }
+
         await page.setCacheEnabled(false)
         const response = await page.goto(imageUrl, {
           waitUntil: 'networkidle0',
@@ -896,6 +905,11 @@ export default class Gentleman {
         })
         const status = response?.status() || 0
         const contentType = response?.headers()['content-type'] || ''
+        if (status === 403) {
+          refreshImageUrl = true
+          const hasSignature = Boolean(new URL(imageUrl).searchParams.get('verify'))
+          throw new Error(`HTTP 403，原图链接${hasSignature ? '带有' : '缺少'} verify`)
+        }
         if (!response || status >= 400) {
           throw new Error(`HTTP ${status || 'unknown'}`)
         }
@@ -909,7 +923,7 @@ export default class Gentleman {
         write_log(
           `[gentleman] ${chapter.name} 原图直接读取成功 (${buffer.length} bytes): ${viewUrl}`
         )
-        return buffer
+        return { buffer, imageUrl }
       } catch (error) {
         lastError = error
         const message = error instanceof Error ? error.message : String(error)
@@ -921,7 +935,10 @@ export default class Gentleman {
     }
 
     const message = lastError instanceof Error ? lastError.message : String(lastError)
-    throw new ChapterSourceError(`${chapter.name} 原图读取失败 ${imageUrl}，${message}`, { cause: lastError })
+    throw new ChapterSourceError(
+      `${chapter.name} 原图读取失败 ${imageUrl}，详情页 ${viewUrl}，${message}`,
+      { cause: lastError }
+    )
   }
 
   /**
@@ -1095,15 +1112,15 @@ export default class Gentleman {
 
         const fileName = this.get_unique_image_file_name(imageUrl, index, usedFileNames, viewUrl)
         const minimumBytes = isGentlemanNamedCover(fileName) ? 1 : minimumPageSize
-        const buffer = await this.get_detail_image_buffer(page, item, viewUrl, imageUrl, minimumBytes)
+        const downloaded = await this.get_detail_image_buffer(page, item, viewUrl, imageUrl, minimumBytes)
         const filePath = path.join(downloadingPath, fileName)
-        fs.writeFileSync(filePath, buffer)
+        fs.writeFileSync(filePath, downloaded.buffer)
 
-        const record = { viewUrl, imageUrl, fileName }
+        const record = { viewUrl, imageUrl: downloaded.imageUrl, fileName }
         this.append_chapter_progress(progressPath, record)
         completed.set(viewUrl, record)
         usedFileNames.set(fileName, viewUrl)
-        item.images.push(imageUrl)
+        item.images.push(record.imageUrl)
         successCount++
         this.onProgress?.subProgress?.(index + 1, viewUrls.length)
       }

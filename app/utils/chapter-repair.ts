@@ -1,6 +1,15 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
+import type { ChapterRepairSelection } from '#type/index.js'
+import {
+  chapterRepairStore,
+  repairPathKey,
+  type ArchivePageSource,
+  type RepairArchive,
+  type RepairAudit,
+  type RepairMark,
+} from '#services/chapter-repair-store'
 import {
   TaskSkipError,
   chapterDownloadSuffix,
@@ -13,21 +22,7 @@ import {
 // 与普通下载缓存一样，更新计数、压缩和整理都会跳过该目录。
 export const chapterRepairFolder = `.chapter-repairs${chapterDownloadSuffix}`
 
-export type ArchivePageSource = { page: string; chapter: string; file: string }
-export type RepairArchive = {
-  location: 'download' | 'archive' | 'organized'
-  name: string
-  projection?: { book: string; pages?: string[]; sources?: ArchivePageSource[] }
-}
-type RepairMark = {
-  name: string
-  backupId: string
-  minimumPages?: number
-  archives?: RepairArchive[]
-  retryAfter?: number
-  checkImageSize?: true
-  blocked?: { reason: string; at: string; chapterUrl?: string; kind: 'source' | 'repair' }
-}
+export type { ArchivePageSource, RepairArchive } from '#services/chapter-repair-store'
 
 export class ChapterSourceError extends Error {}
 
@@ -39,10 +34,6 @@ export class ChapterUnavailableError extends ChapterSourceError {
 
 export function isUnavailableChapterStatus(status?: number): status is 404 | 410 {
   return status === 404 || status === 410
-}
-
-function normalizeName(name: string): string {
-  return process.platform === 'win32' ? name.toLowerCase() : name
 }
 
 export function isRepairFileName(name: unknown): name is string {
@@ -67,7 +58,7 @@ function isRepairArchive(archive: RepairArchive, chapter: string) {
   ) return false
   const projection = archive.projection
   if (projection === undefined) {
-    return normalizeName(archive.name.slice(0, -4)) === normalizeName(chapter)
+    return repairPathKey(archive.name.slice(0, -4)) === repairPathKey(chapter)
   }
   return (
     projection &&
@@ -79,13 +70,12 @@ function isRepairArchive(archive: RepairArchive, chapter: string) {
   )
 }
 
-function markerPath(chapterPath: string): string {
-  const name = normalizeName(path.basename(chapterPath))
-  const key = createHash('sha256').update(name).digest('hex')
-  return path.join(path.dirname(chapterPath), chapterRepairFolder, `${key}.json`)
+function legacyMarkName(chapter: string): string {
+  const key = createHash('sha256').update(repairPathKey(chapter)).digest('hex')
+  return `${key}.json`
 }
 
-function readMark(file: string): RepairMark {
+function readLegacyMark(file: string): RepairMark {
   const mark = JSON.parse(fs.readFileSync(file, 'utf-8')) as RepairMark
   if (
     !isRepairFileName(mark?.name) ||
@@ -110,6 +100,114 @@ function readMark(file: string): RepairMark {
   return mark
 }
 
+function missingFile(error: unknown): boolean {
+  return (error as NodeJS.ErrnoException).code === 'ENOENT'
+}
+
+export function resolveChapterRepairDirectory(directory: string): string {
+  const absolute = path.resolve(directory)
+  try {
+    return fs.realpathSync.native(absolute)
+  } catch (error) {
+    if (!missingFile(error)) throw error
+  }
+  const parent = path.dirname(absolute)
+  return parent === absolute ? absolute : path.join(resolveChapterRepairDirectory(parent), path.basename(absolute))
+}
+
+function importLegacyFile(manga: string, file: string, website?: string) {
+  const store = chapterRepairStore()
+  const imported = store.write(() => {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false })
+    if (!stat?.isFile()) return false
+    const mark = readLegacyMark(file)
+    if (legacyMarkName(mark.name) !== path.basename(file)) {
+      throw new Error(`章节修复标记与目录不匹配 ${file}`)
+    }
+    store.save(manga, { ...mark, website }, stat.mtime.toISOString())
+    return true
+  })
+  if (imported) {
+    try {
+      fs.unlinkSync(file)
+    } catch (error) {
+      if (!missingFile(error)) throw error
+    }
+  }
+}
+
+function importLegacyChapter(manga: string, name: string) {
+  if (chapterRepairStore().isLibraryImported(path.dirname(manga))) return
+  const directory = path.join(manga, chapterRepairFolder)
+  if (!fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return
+  const file = path.join(directory, legacyMarkName(name))
+  if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) importLegacyFile(manga, file)
+}
+
+async function importLegacyLibrary(library: string, website: string) {
+  const store = chapterRepairStore()
+  if (store.isLibraryImported(library)) return
+  let books: fs.Dirent[]
+  try {
+    books = await fs.promises.readdir(library, { withFileTypes: true })
+  } catch (error) {
+    if (!missingFile(error)) throw error
+    return
+  }
+
+  let complete = true
+  for (const book of books) {
+    if (!book.isDirectory() || book.name.startsWith('.') || !isRepairFileName(book.name)) continue
+    const manga = path.join(library, book.name)
+    try {
+      if (!await importLegacyManga(manga, website)) complete = false
+    } catch (error) {
+      complete = false
+      write_log(`[chapter repair] 无法迁移 ${manga} 的旧标记 (${error})`)
+    }
+  }
+  if (complete) store.finishLibraryImport(library)
+}
+
+async function importLegacyManga(manga: string, website: string) {
+  const directory = path.join(manga, chapterRepairFolder)
+  const stat = await fs.promises.lstat(directory).catch((error) => {
+    if (!missingFile(error)) throw error
+  })
+  if (!stat?.isDirectory()) return true
+  return importLegacyEntries(manga, await fs.promises.readdir(directory, { withFileTypes: true }), website)
+}
+
+function importLegacyEntries(manga: string, entries: fs.Dirent[], website?: string): boolean {
+  const directory = path.join(manga, chapterRepairFolder)
+  let complete = true
+  for (const entry of entries) {
+    if (entry.isFile() && /^[0-9a-f]{64}\.json$/.test(entry.name)) {
+      const file = path.join(directory, entry.name)
+      try {
+        importLegacyFile(manga, file, website)
+      } catch (error) {
+        complete = false
+        write_log(`[chapter repair] 无法迁移旧标记 ${file} (${error})`)
+      }
+    }
+  }
+  return complete
+}
+
+const libraryImports = new Map<string, Promise<void>>()
+
+export async function importLegacyChapterRepairs(library: string, website: string) {
+  const directory = resolveChapterRepairDirectory(library)
+  const key = repairPathKey(directory)
+  let migration = libraryImports.get(key)
+  if (!migration) {
+    migration = importLegacyLibrary(directory, website).finally(() => libraryImports.delete(key))
+    libraryImports.set(key, migration)
+  }
+  await migration
+}
+
 function removeBackup(backup: string) {
   try {
     fs.rmSync(backup, { recursive: true, force: true })
@@ -118,15 +216,14 @@ function removeBackup(backup: string) {
   }
 }
 
-function getRepairMark(chapterPath: string): RepairMark | null {
-  const file = markerPath(chapterPath)
-  if (!fs.lstatSync(path.dirname(file), { throwIfNoEntry: false })?.isDirectory()) return null
-  if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return null
-  const mark = readMark(file)
-  if (markerPath(path.join(path.dirname(chapterPath), mark.name)) !== file) {
-    throw new Error(`章节修复标记与目录不匹配 ${file}`)
-  }
-  const backup = path.join(path.dirname(file), `${mark.backupId}.previous`)
+function recoverRepairMark(
+  manga: string,
+  name: string,
+  mark: RepairMark,
+  cleanupAfterCommit: (file: string) => void
+): RepairMark | undefined {
+  const chapterPath = path.join(manga, name)
+  const backup = path.join(manga, chapterRepairFolder, `${mark.backupId}.previous`)
   const previous = fs.lstatSync(backup, { throwIfNoEntry: false })
   if (!previous) return mark
   if (!previous.isDirectory()) throw new Error(`无效的修复备份 ${backup}`)
@@ -146,79 +243,109 @@ function getRepairMark(chapterPath: string): RepairMark | null {
       fs.renameSync(replaced, chapterPath)
       throw error
     }
-    removeBackup(replaced)
+    cleanupAfterCommit(replaced)
     return mark
   }
-  fs.unlinkSync(file)
-  removeBackup(backup)
-  return null
+  chapterRepairStore().delete(manga, name)
+  cleanupAfterCommit(backup)
+}
+
+function getRepairMark(chapterPath: string): RepairMark | undefined {
+  const manga = resolveChapterRepairDirectory(path.dirname(chapterPath))
+  const name = path.basename(chapterPath)
+  importLegacyChapter(manga, name)
+  return recoverStoredRepair(manga, name)
+}
+
+function recoverStoredRepair(manga: string, name: string): RepairMark | undefined {
+  const store = chapterRepairStore()
+  const mark = store.get(manga, name)
+  if (!mark) return
+  const directory = path.join(manga, chapterRepairFolder)
+  if (!fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() ||
+    !fs.lstatSync(path.join(directory, `${mark.backupId}.previous`), { throwIfNoEntry: false })) {
+    return mark
+  }
+  let cleanup: string | undefined
+  const recovered = store.write(() => {
+    const current = store.get(manga, name)
+    return current && recoverRepairMark(manga, name, current, (file) => { cleanup = file })
+  })
+  if (cleanup) removeBackup(cleanup)
+  return recovered
 }
 
 export function markChapterForRepair(
   chapterPath: string,
   minimumPages?: number,
   archive?: RepairArchive,
-  options?: { checkImageSize?: boolean; blocked?: RepairMark['blocked'] }
+  options?: { checkImageSize?: boolean; blocked?: RepairMark['blocked']; website?: string; audit?: RepairAudit }
 ): boolean {
-  const previous = getRepairMark(chapterPath)
-  const minimum = Math.max(minimumPages ?? 0, previous?.minimumPages ?? 0) || undefined
-  const archives = previous?.archives ?? []
-  const archiveIndex = archive
-    ? archives.findIndex(
-        (item) =>
-          item.location === archive.location &&
-          normalizeName(item.name) === normalizeName(archive.name) &&
-          normalizeName(item.projection?.book ?? '') === normalizeName(archive.projection?.book ?? '')
-      )
-    : -1
-  const updatedArchive = archive && JSON.stringify(archives[archiveIndex]) !== JSON.stringify(archive)
-  const checkImageSize = previous?.checkImageSize || (options?.checkImageSize ? true : undefined)
-  if (
-    previous &&
-    minimum === previous.minimumPages &&
-    checkImageSize === previous.checkImageSize &&
-    !updatedArchive &&
-    !options?.blocked
-  ) return false
-  if (archive && !isRepairArchive(archive, path.basename(chapterPath))) {
-    throw new Error(`无效的待修复 ZIP ${archive.name}`)
-  }
-  const file = markerPath(chapterPath)
-  fs.mkdirSync(path.dirname(file), { recursive: true })
-  if (!fs.lstatSync(path.dirname(file)).isDirectory()) throw new Error(`无效的修复标记目录 ${file}`)
-  const mark: RepairMark = {
-    ...previous,
-    name: path.basename(chapterPath),
-    backupId: previous?.backupId ?? randomUUID(),
-    minimumPages: minimum,
-    checkImageSize,
-    blocked: options?.blocked ?? previous?.blocked,
-    retryAfter: options?.blocked ? undefined : previous?.retryAfter,
-    archives: !updatedArchive
-      ? previous?.archives
-      : archiveIndex === -1
-        ? [...archives, archive]
-        : archives.map((item, index) => index === archiveIndex ? archive : item),
-  }
-  writeMark(file, mark)
-  return !previous
-}
-
-function writeMark(file: string, mark: RepairMark) {
-  const temporary = `${file}.${randomUUID()}.tmp`
-  fs.writeFileSync(temporary, JSON.stringify(mark), 'utf-8')
-  fs.renameSync(temporary, file)
+  const manga = resolveChapterRepairDirectory(path.dirname(chapterPath))
+  const name = path.basename(chapterPath)
+  const store = chapterRepairStore()
+  importLegacyChapter(manga, name)
+  recoverStoredRepair(manga, name)
+  return store.write(() => {
+    const previous = store.get(manga, name)
+    const minimum = Math.max(minimumPages ?? 0, previous?.minimumPages ?? 0) || undefined
+    const archives = previous?.archives ?? []
+    const archiveIndex = archive
+      ? archives.findIndex(
+          (item) =>
+            item.location === archive.location &&
+            repairPathKey(item.name) === repairPathKey(archive.name) &&
+            repairPathKey(item.projection?.book ?? '') === repairPathKey(archive.projection?.book ?? '')
+        )
+      : -1
+    const updatedArchive = archive && JSON.stringify(archives[archiveIndex]) !== JSON.stringify(archive)
+    const checkImageSize = previous?.checkImageSize || (options?.checkImageSize ? true : undefined)
+    const website = previous?.website ?? options?.website
+    const audit = options?.audit ?? previous?.audit
+    if (
+      previous &&
+      minimum === previous.minimumPages &&
+      checkImageSize === previous.checkImageSize &&
+      website === previous.website &&
+      JSON.stringify(audit) === JSON.stringify(previous.audit) &&
+      !updatedArchive &&
+      !options?.blocked
+    ) return false
+    if (archive && !isRepairArchive(archive, name)) {
+      throw new Error(`无效的待修复 ZIP ${archive.name}`)
+    }
+    const mark: RepairMark = {
+      ...previous,
+      name,
+      backupId: previous?.backupId ?? randomUUID(),
+      website,
+      audit,
+      minimumPages: minimum,
+      checkImageSize,
+      blocked: options?.blocked ?? previous?.blocked,
+      retryAfter: options?.blocked ? undefined : previous?.retryAfter,
+      archives: !updatedArchive
+        ? previous?.archives
+        : archiveIndex === -1
+          ? [...archives, archive]
+          : archives.map((item, index) => index === archiveIndex ? archive : item),
+    }
+    store.save(manga, mark)
+    return !previous
+  })
 }
 
 export function blockChapterRepair(
   chapterPath: string,
   reason: string,
   chapterUrl?: string,
-  kind: 'source' | 'repair' = 'source'
+  kind: 'source' | 'repair' = 'source',
+  website?: string
 ): string {
   // 原图链接可能带临时签名，标记只保存地址和故障原因。
   const safeReason = reason.replace(/(https?:\/\/[^\s,，)\]?#]+)[?#][^\s,，)\]]*/g, '$1')
   markChapterForRepair(chapterPath, undefined, undefined, {
+    website,
     blocked: {
       reason: safeReason,
       at: new Date().toISOString(),
@@ -230,12 +357,12 @@ export function blockChapterRepair(
   return safeReason
 }
 
-export function stopAfterChapterFailure(chapterPath: string, chapterUrl: string, error: unknown): never {
+export function stopAfterChapterFailure(chapterPath: string, chapterUrl: string, error: unknown, website?: string): never {
   if (isTaskAbortError(error) || isTaskPauseError(error) || isTaskSkipError(error)) throw error
   const sourceFailure = error instanceof ChapterSourceError
   if (!sourceFailure && !hasChapterRepair(chapterPath)) throw error
   const reason = error instanceof Error ? error.message : String(error)
-  const safeReason = blockChapterRepair(chapterPath, reason, chapterUrl, sourceFailure ? 'source' : 'repair')
+  const safeReason = blockChapterRepair(chapterPath, reason, chapterUrl, sourceFailure ? 'source' : 'repair', website)
   throw new TaskSkipError(`${path.basename(chapterPath)} 已记录故障，本次下载结束，跳过打包。 ${safeReason}`)
 }
 
@@ -243,25 +370,64 @@ export function pendingChapterRepairs(
   mangaPath: string,
   mode: 'all' | 'ready' | 'blocked' = 'all'
 ): Set<string> {
-  const directory = path.join(mangaPath, chapterRepairFolder)
+  const manga = resolveChapterRepairDirectory(mangaPath)
+  const store = chapterRepairStore()
+  if (!store.isLibraryImported(path.dirname(manga))) {
+    const directory = path.join(manga, chapterRepairFolder)
+    if (fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) {
+      importLegacyEntries(manga, fs.readdirSync(directory, { withFileTypes: true }))
+    }
+  }
   const pending = new Set<string>()
-  if (!fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()) return pending
-  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-    if (!entry.isFile() || !/^[0-9a-f]{64}\.json$/.test(entry.name)) continue
-    const mark = readMark(path.join(directory, entry.name))
-    const chapterPath = path.join(mangaPath, mark.name)
-    if (path.basename(markerPath(chapterPath)) !== entry.name) continue
-    const pendingMark = getRepairMark(chapterPath)
+  for (const { name } of store.list(manga)) {
+    const pendingMark = recoverStoredRepair(manga, name)
     if (!pendingMark) continue
     // 兼容旧版延期文件，避免更新后重新刷已失败的章节。
     const blocked = pendingMark.blocked !== undefined || pendingMark.retryAfter !== undefined
-    if (mode === 'all' || (mode === 'blocked') === blocked) pending.add(mark.name)
+    if (mode === 'all' || (mode === 'blocked') === blocked) pending.add(name)
   }
   return pending
 }
 
+export function clearChapterRepairMarks(manga: string, selection: ChapterRepairSelection[]) {
+  const store = chapterRepairStore()
+  return store.write(() => {
+    const marks = new Map(store.list(manga).map((mark) => [mark.name, mark]))
+    const targets = new Map(selection.map(({ name, backupId }) => [name, backupId]))
+    const directory = path.join(manga, chapterRepairFolder)
+    const hasCache = fs.lstatSync(directory, { throwIfNoEntry: false })?.isDirectory()
+    const mayImportLegacy = hasCache && !store.isLibraryImported(path.dirname(manga))
+    for (const [name, backupId] of targets) {
+      const mark = marks.get(name)
+      if (!mark || mark.backupId !== backupId) throw new Error('异常记录已更新，请刷新章节列表后重试')
+      if (hasCache && fs.lstatSync(path.join(directory, `${mark.backupId}.previous`), { throwIfNoEntry: false })) {
+        throw new Error(`「${name}」有待恢复的修复备份，请先完成恢复`)
+      }
+      if (mayImportLegacy && fs.lstatSync(path.join(directory, legacyMarkName(name)), { throwIfNoEntry: false })?.isFile()) {
+        throw new Error(`「${name}」的旧标记仍在迁移中，请稍后重试`)
+      }
+    }
+    for (const name of targets.keys()) store.delete(manga, name)
+    return { cleared: targets.size, remaining: marks.size - targets.size }
+  })
+}
+
+export function selectedChapterRepairs(mangaPath: string, selection?: ChapterRepairSelection[]): Set<string> {
+  if (!selection) return pendingChapterRepairs(mangaPath, 'ready')
+  const manga = resolveChapterRepairDirectory(mangaPath)
+  const pending = pendingChapterRepairs(manga)
+  const result = new Set<string>()
+  for (const { name, backupId } of selection) {
+    if (pending.has(name) && chapterRepairStore().get(manga, name)?.backupId === backupId) result.add(name)
+  }
+  return result
+}
+
 export function hasChapterRepair(chapterPath: string): boolean {
-  return fs.lstatSync(markerPath(chapterPath), { throwIfNoEntry: false })?.isFile() === true
+  const manga = resolveChapterRepairDirectory(path.dirname(chapterPath))
+  const name = path.basename(chapterPath)
+  importLegacyChapter(manga, name)
+  return chapterRepairStore().get(manga, name) !== undefined
 }
 
 export function chapterRepairChecksImageSize(chapterPath: string): boolean {
@@ -296,41 +462,49 @@ export function publishChapterDirectory(
   beforePublish?: () => void,
   publishArchives?: () => void
 ): void {
-  const mark = getRepairMark(chapterPath)
-  if (!mark) {
-    if (fs.existsSync(chapterPath)) fs.rmdirSync(chapterPath)
-    beforePublish?.()
-    fs.renameSync(staged, chapterPath)
-    return
-  }
+  const manga = resolveChapterRepairDirectory(path.dirname(chapterPath))
+  const name = path.basename(chapterPath)
+  const store = chapterRepairStore()
+  importLegacyChapter(manga, name)
+  recoverStoredRepair(manga, name)
+  let backup: string | undefined
+  let replaced = false
+  try {
+    store.write(() => {
+      const mark = store.get(manga, name)
+      if (!mark) {
+        if (fs.existsSync(chapterPath)) fs.rmdirSync(chapterPath)
+        beforePublish?.()
+        fs.renameSync(staged, chapterPath)
+        return
+      }
 
-  if (mark.minimumPages !== undefined && imageCount < mark.minimumPages) {
-    throw new Error(
-      `修复后的图片数 ${imageCount} 少于原记录的 ${mark.minimumPages}: ${chapterPath}`
-    )
-  }
-  if (mark.archives?.length && !publishArchives) {
-    throw new Error(`修复任务尚未准备新的 ZIP: ${chapterPath}`)
-  }
-  const file = markerPath(chapterPath)
-  const backup = path.join(path.dirname(file), `${mark.backupId}.previous`)
-  const original = fs.lstatSync(chapterPath, { throwIfNoEntry: false })
-  if (original && !original.isDirectory()) throw new Error(`原章节不是普通目录 ${chapterPath}`)
-  beforePublish?.()
-  if (original) fs.renameSync(chapterPath, backup)
-  try {
-    fs.renameSync(staged, chapterPath)
+      if (mark.minimumPages !== undefined && imageCount < mark.minimumPages) {
+        throw new Error(`修复后的图片数 ${imageCount} 少于原记录的 ${mark.minimumPages}: ${chapterPath}`)
+      }
+      if (mark.archives?.length && !publishArchives) {
+        throw new Error(`修复任务尚未准备新的 ZIP: ${chapterPath}`)
+      }
+      const original = fs.lstatSync(chapterPath, { throwIfNoEntry: false })
+      if (original && !original.isDirectory()) throw new Error(`原章节不是普通目录 ${chapterPath}`)
+      beforePublish?.()
+      if (original) {
+        const directory = path.join(manga, chapterRepairFolder)
+        fs.mkdirSync(directory, { recursive: true })
+        if (!fs.lstatSync(directory).isDirectory()) throw new Error(`无效的修复缓存目录 ${directory}`)
+        const target = path.join(directory, `${mark.backupId}.previous`)
+        fs.renameSync(chapterPath, target)
+        backup = target
+      }
+      fs.renameSync(staged, chapterPath)
+      replaced = true
+      publishArchives?.()
+      store.delete(manga, name)
+    })
   } catch (error) {
-    if (original) fs.renameSync(backup, chapterPath)
+    if (replaced) fs.renameSync(chapterPath, staged)
+    if (backup) fs.renameSync(backup, chapterPath)
     throw error
   }
-  try {
-    publishArchives?.()
-    fs.unlinkSync(file)
-  } catch (error) {
-    fs.renameSync(chapterPath, staged)
-    if (original) fs.renameSync(backup, chapterPath)
-    throw error
-  }
-  if (original) removeBackup(backup)
+  if (backup) removeBackup(backup)
 }

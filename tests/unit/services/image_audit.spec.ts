@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { test } from '@japa/runner'
+import { chapterRepairStore } from '#services/chapter-repair-store'
 import { auditChapterImages } from '#services/image-audit'
 import { organizeGentlemanImages, projectGentlemanRepairPages } from '#services/gentleman-organize'
 import { publishChapterWithArchives } from '#services/chapter-archive-repair'
@@ -118,6 +119,9 @@ test('audits mark a damaged directory and rebuild a damaged ZIP from the complet
     assert.isTrue(fs.existsSync(unreadableZip))
     assert.isTrue(fs.existsSync(path.join(incomplete, '00000.jpg')))
     assert.isTrue(hasChapterRepair(incomplete))
+    const mark = chapterRepairStore().get(rawBook, 'Chapter 1')
+    assert.equal(mark?.website, 'omegascans')
+    assert.deepInclude(mark?.audit ?? {}, { expectedPages: 2, localPages: 1, missingPages: 1 })
     assert.isFalse(hasChapterRepair(complete))
     assert.deepEqual(
       (await readChapterPageFiles(missingZip, true)).map((page) => page.name).sort(),

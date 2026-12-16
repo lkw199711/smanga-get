@@ -112,6 +112,13 @@ test.group('Gentleman image download', (group) => {
     )
     assert.equal(
       (service as any).get_view_image_url(
+        '<img id="picarea" data-src="/original.jpg" src="/original.jpg?verify=current">',
+        'https://www.wnacg.ru/photos-view-id-32938947.html'
+      ),
+      'https://www.wnacg.ru/original.jpg?verify=current'
+    )
+    assert.equal(
+      (service as any).get_view_image_url(
         '<html><body>image unavailable</body></html>',
         'https://www.wnacg.ru/photos-view-id-32938947.html'
       ),
@@ -328,6 +335,59 @@ test.group('Gentleman image download', (group) => {
       )
     )
     assert.deepEqual(metadata.chapters, [{ name: chapter.name, url: chapter.url, imageCount: 1 }])
+  })
+
+  test('refreshes the detail link after an original image returns 403', async ({ assert }) => {
+    set_config({
+      gentleman: {
+        ...get_config('gentleman'),
+        detailImageDirectRetry: 2,
+        detailImageDirectRetryDelayMs: 0,
+      },
+    })
+    const chapterUrl = 'https://www.wnacg.ru/photos-index-aid-2.html'
+    const viewUrl = 'https://www.wnacg.ru/photos-view-id-21.html'
+    const bareUrl = 'https://img5.qy0.ru/data/2/1/001.jpg'
+    const signedUrl = `${bareUrl}?verify=refreshed`
+    const chapter = { name: 'Refresh 1話', url: chapterUrl, imageNum: 1, images: [] }
+    const service = new Gentleman({ website: 'gentleman', id: 1, name: 'Refresh', url: chapterUrl })
+    const originalNewPage = gentlemanBrowser.new_page
+    const navigations: string[] = []
+    let detailReads = 0
+
+    ;(service as any).get_chapter_view_urls = async () => [viewUrl]
+    gentlemanBrowser.new_page = async () =>
+      ({
+        goto: async (url: string, options?: { referer?: string }) => {
+          navigations.push(url)
+          if (url === viewUrl) return { status: () => 200 }
+          assert.equal(options?.referer, viewUrl)
+          if (url === bareUrl) return { status: () => 403, headers: () => ({}) }
+          return {
+            status: () => 200,
+            headers: () => ({ 'content-type': 'image/jpeg' }),
+            buffer: async () => pageBuffer('refreshed-original'),
+          }
+        },
+        content: async () =>
+          `<img id="picarea" src="${++detailReads === 1 ? bareUrl : signedUrl}">`,
+        title: async () => 'image detail',
+        setCacheEnabled: async () => {},
+        close: async () => {},
+      }) as any
+
+    try {
+      await (service as any).download_chapter_images(chapter)
+    } finally {
+      gentlemanBrowser.new_page = originalNewPage
+    }
+
+    assert.deepEqual(navigations, [viewUrl, bareUrl, viewUrl, signedUrl])
+    assert.deepEqual(chapter.images, [signedUrl])
+    assert.deepEqual(
+      fs.readFileSync(path.join(downloadPath, 'Refresh', chapter.name, '001.jpg')),
+      pageBuffer('refreshed-original')
+    )
   })
 
   test('replaces the detail page after 58 loads', async ({ assert }) => {

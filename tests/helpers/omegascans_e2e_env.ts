@@ -1,6 +1,9 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { subsribeType } from '#type/index.js'
+import { saveCatalogScan } from '#services/source-manga-catalog'
+import { subscriptionDatabase } from '#services/subscription-schema'
+import { sourceMangaKey } from '#utils/source-manga-identity'
 import { dataRoot, get_config, set_config } from '#utils/index'
 
 export type OmegaScansE2EContext = {
@@ -86,11 +89,6 @@ export function createOmegaScansE2EContext(): OmegaScansE2EContext {
     },
   })
 
-  // omegascans.json 漫画元数据：追加测试条目到已有数据，cleanup 时移除
-  const omegascansFile = path.join(dataDir, 'omegascans.json')
-  const existingMangaList: any[] = fs.existsSync(omegascansFile)
-    ? JSON.parse(fs.readFileSync(omegascansFile, 'utf-8'))
-    : []
   const testMangaEntry = {
     id: mangaId,
     title: mangaName,
@@ -102,11 +100,7 @@ export function createOmegaScansE2EContext(): OmegaScansE2EContext {
     rating: Number(process.env.OMEGASCANS_E2E_RATING || 0),
     series_slug: seriesSlug,
   }
-  // 去重：移除同 id 的旧条目，追加新条目
-  const updatedMangaList = existingMangaList
-    .filter((item: any) => item.id !== mangaId)
-    .concat(testMangaEntry)
-  fs.writeFileSync(omegascansFile, JSON.stringify(updatedMangaList, null, 2), 'utf-8')
+  saveCatalogScan('omegascans', [testMangaEntry])
 
   return {
     root: e2eRoot,
@@ -136,14 +130,8 @@ export function createOmegaScansE2EContext(): OmegaScansE2EContext {
         set_config(restoreConfig)
       }
 
-      // 从 omegascans.json 中移除测试漫画条目
-      if (fs.existsSync(omegascansFile)) {
-        const currentList: any[] = JSON.parse(fs.readFileSync(omegascansFile, 'utf-8'))
-        const restoredList = currentList.filter((item: any) => item.id !== mangaId)
-        if (restoredList.length !== currentList.length) {
-          fs.writeFileSync(omegascansFile, JSON.stringify(restoredList, null, 2), 'utf-8')
-        }
-      }
+      subscriptionDatabase().prepare('DELETE FROM source_manga_catalog WHERE source_key = ?')
+        .run(sourceMangaKey('omegascans', mangaId))
 
       fs.rmSync(e2eRoot, { recursive: true, force: true })
     },

@@ -3,6 +3,8 @@ import path from 'node:path'
 import { mock } from 'node:test'
 import { test } from '@japa/runner'
 import { gentlemanBrowser, omegascansBrowser } from '#api/browser'
+import { subscribe_read, subscribe_write } from '#api/subsribe'
+import { chapterRepairStore } from '#services/chapter-repair-store'
 import { MangaTask, mangaTask } from '#api/task'
 import TasksController from '#controllers/tasks_controller'
 import Gentleman from '#services/gentleman'
@@ -12,7 +14,7 @@ import { ToomicsBrowserSession } from '#services/toomics/browser-session'
 import { ToomicsChapterDownloader, type ChapterInfo } from '#services/toomics/chapter-downloader'
 import { ToomicsMetaFetcher } from '#services/toomics/meta-fetcher'
 import { PassThroughScheduler } from '#services/scheduler'
-import { getTestDataDir, getTestDataRoot } from '#tests/helpers/test_data_dir'
+import { getTestDataRoot } from '#tests/helpers/test_data_dir'
 import type { taskType } from '#type/index.js'
 import {
   blockChapterRepair,
@@ -28,8 +30,7 @@ test('each repair button queues repair-only downloads for its own site', async (
 }) => {
   const root = fs.mkdtempSync(path.join(getTestDataRoot(), 'repair-scan-'))
   const config = get_config() ?? {}
-  const subscribeFile = path.join(getTestDataDir(), 'subscribe.json')
-  const savedSubscriptions = fs.existsSync(subscribeFile) ? fs.readFileSync(subscribeFile) : undefined
+  const savedSubscriptions = subscribe_read()
   const omegaDownload = path.join(root, 'omega-download')
   const omegaArchive = path.join(root, 'omega-archive')
   const toomicsDownload = path.join(root, 'toomics-download')
@@ -51,7 +52,8 @@ test('each repair button queues repair-only downloads for its own site', async (
   }
 
   try {
-    fs.writeFileSync(subscribeFile, '[]')
+    subscribe_write([])
+    for (const library of [omegaDownload, toomicsDownload, gentlemanDownload]) fs.mkdirSync(library)
     replace_config({
       ...config,
       omegascans: { downloadPath: omegaDownload, compressPath: omegaArchive },
@@ -111,8 +113,7 @@ test('each repair button queues repair-only downloads for its own site', async (
     toomics.mock.restore()
     omega.mock.restore()
     replace_config(config)
-    if (savedSubscriptions) fs.writeFileSync(subscribeFile, savedSubscriptions)
-    else fs.rmSync(subscribeFile, { force: true })
+    subscribe_write(savedSubscriptions)
     fs.rmSync(root, { recursive: true, force: true })
   }
 })
@@ -140,6 +141,7 @@ test('all three sites keep subscription downloads separate from marked chapter r
   const gentlemanOnlineName = 'Gentleman Repair 1話'
   let sourceFailure = ''
   let repairOnly = false
+  let repairSelection: taskType['repairSelection']
   const onlineNames = (repair: string) => [completed, repair, ordinary, ...(sourceFailure ? [sourceFailure] : [])]
 
   const restoreBrowser = gentlemanBrowser.browser
@@ -199,7 +201,7 @@ test('all three sites keep subscription downloads separate from marked chapter r
       fs.writeFileSync(path.join(finished, '00000.jpg'), 'already downloaded')
     }
 
-    const omegaParams = { website: 'omegascans', id: 1, name: omegaTitle, chapterCount: 10, repairOnly }
+    const omegaParams: taskType = { website: 'omegascans', id: 1, name: omegaTitle, chapterCount: 10, repairOnly }
     const omega = new OmegaScans(omegaParams)
     omega.get_meta = async () => {
       omega.meta = { chapters: onlineNames(marked).map((name) => ({ name, price: 0 })) }
@@ -222,12 +224,13 @@ test('all three sites keep subscription downloads separate from marked chapter r
     }
     const runOmega = () => {
       omegaParams.repairOnly = repairOnly
+      omegaParams.repairSelection = repairSelection
       return omega.start()
     }
     const runToomics = () =>
-      new Toomics({ website: 'toomics', id: 2, name: toomicsTitle, chapterCount: 10, repairOnly }).start()
+      new Toomics({ website: 'toomics', id: 2, name: toomicsTitle, chapterCount: 10, repairOnly, repairSelection }).start()
 
-    const gentlemanParams = {
+    const gentlemanParams: taskType = {
       website: 'gentleman',
       id: 3,
       name: gentlemanTitle,
@@ -269,6 +272,7 @@ test('all three sites keep subscription downloads separate from marked chapter r
       { title: toomicsTitle, original: marked, run: runToomics },
       { title: gentlemanTitle, original: gentlemanOldName, run: () => {
         gentlemanParams.repairOnly = repairOnly
+        gentlemanParams.repairSelection = repairSelection
         return gentleman.start()
       } },
     ]
@@ -304,6 +308,20 @@ test('all three sites keep subscription downloads separate from marked chapter r
       omegaTitle, `${omegaTitle}:small`, toomicsTitle, `${toomicsTitle}:small`,
       gentlemanTitle, `${gentlemanTitle}:small`,
       `${omegaTitle}:new`, `${toomicsTitle}:new`, `${gentlemanTitle}:new`,
+    ])
+
+    const beforeSelection = downloaded.length
+    sourceFailure = ''
+    for (const { title, original, run } of tasks) {
+      const manga = path.join(downloadPath, title)
+      blockChapterRepair(path.join(manga, ordinary), 'Earlier source failure')
+      const selected = chapterRepairStore().get(manga, ordinary)!
+      repairSelection = [{ name: selected.name, backupId: selected.backupId }]
+      await run()
+      assert.isTrue(pendingChapterRepairs(manga, 'ready').has(original))
+    }
+    assert.deepEqual(downloaded.slice(beforeSelection), [
+      `OmegaScans:${ordinary}`, `Toomics:${ordinary}`, `Gentleman:${ordinary}:${ordinary}`,
     ])
   } finally {
     gentlemanBrowser.browser = restoreBrowser

@@ -15,6 +15,7 @@ import MangaResult from '#models/manga_result'
 import ToomicsAll from '#services/toomics-all'
 import ToomicsDayUpdate from '#services/toomics-update'
 import { hasToomicsChapterUpdate, resolveToomicsSite } from '#services/toomics/local-chapters'
+import { normalizeSubscriptionTask } from '#utils/source-manga-identity'
 let subsribeCron: any = { stop: () => { } }
 let toomicsScAllCoversCron: any = { stop: () => { } }
 let toomicsTcAllCoversCron: any = { stop: () => { } }
@@ -104,20 +105,20 @@ export function create_scan_cron() {
 
     const subsribe = subscribe_read()
     for (let i = 0; i < subsribe.length; i++) {
-      const item: subsribeType = subsribe[i]
+      const item = normalizeSubscriptionTask(subsribe[i])
       const shouldSkip = await shouldSkipSubscription(item)
       if (shouldSkip) continue
 
       // 对 toomics 订阅，入队前比对本地章节数与线上章节数，无更新则不入队
       if (item.website === 'toomics' && typeof item.chapterCount === 'number' && item.chapterCount > 0) {
         const folderName = make_can_be_floder(item.name)
-        if (!hasChapterUpdate(folderName, item.chapterCount, item.website, item.url)) {
+        if (!hasChapterUpdate(folderName, item.chapterCount, item.website, item.url, item.langTag)) {
           write_log(`[订阅分配] ${item.name} 无新章节 (本地已齐)，跳过入队`)
           continue
         }
       }
 
-      mangaTask.add(item)
+      mangaTask.enqueueSubscriptionDownload(item)
     }
 
     // 压缩简体漫画
@@ -138,11 +139,11 @@ export function create_scan_cron() {
  *   本地章节目录数 + 仅存在于压缩目录的 zip 数 + 0.9 容差 < 线上章节数 → 有更新
  * 0.9 容差用于应对请假条、临时公告等非整数章节（如 60.5）
  */
-function hasChapterUpdate(mangaName: string, chapterCount: number, website: string, url?: string): boolean {
+function hasChapterUpdate(mangaName: string, chapterCount: number, website: string, url?: string, language?: string): boolean {
   // 修复模式：强制所有任务入队，用于补全损坏的 meta.json
   // if (process.env.FORCE_CHAPTER_UPDATE === '1') return true
   // 从 URL 推断语言标签，匹配实际下载目录（与 Toomics 构造器一致）
-  const configKey = resolveToomicsSite(url, undefined, website)
+  const configKey = resolveToomicsSite(url, language, website)
 
   const config = get_config(configKey) || {}
   const downloadPath = config?.downloadPath || ''
@@ -162,14 +163,14 @@ export async function task_allocation() {
 
   const subsribe = subscribe_read()
   for (let i = 0; i < subsribe.length; i++) {
-    const item: subsribeType = subsribe[i]
+    const item = normalizeSubscriptionTask(subsribe[i])
     const shouldSkip = await shouldSkipSubscription(item)
     if (shouldSkip) continue
 
     // 对 toomics 订阅，入队前比对本地章节数与线上章节数，无更新则不入队
     if (item.website === 'toomics' && typeof item.chapterCount === 'number' && item.chapterCount > 0) {
       const folderName = make_can_be_floder(item.name)
-      if (!hasChapterUpdate(folderName, item.chapterCount, item.website, item.url)) {
+      if (!hasChapterUpdate(folderName, item.chapterCount, item.website, item.url, item.langTag)) {
         write_log(`[订阅分配] ${item.name} 无新章节 (本地已齐)，跳过入队`)
         continue
       }
@@ -180,7 +181,7 @@ export async function task_allocation() {
       write_log(`[订阅分配] ${item.website}:${item.id} ${item.name} 入队`)
     }
 
-    mangaTask.add(item)
+    mangaTask.enqueueSubscriptionDownload(item)
   }
 }
 

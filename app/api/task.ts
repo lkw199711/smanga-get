@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { runningTaskType, subsribeType, taskProgressType, taskType } from '#type/index.js'
+import { normalizeSubscriptionTask, subscriptionKey } from '#utils/source-manga-identity'
 import {
   bilibiliBrowser,
   gentlemanBrowser,
@@ -710,16 +711,61 @@ export class MangaTask extends Task {
     this.scheduler = new AntiBotScheduler()
   }
 
+  enqueueSubscriptionDownload(candidate: taskType): boolean {
+    const key = subscriptionKey(candidate)
+    const matches = (task: taskType) => !task.repairOnly && subscriptionKey(task) === key
+    const queued = this.tasks.find(matches)
+    if (queued) {
+      if (candidate.fromCatalogScan) queued.fromCatalogScan = true
+      return false
+    }
+    const active = this.getRunning()
+    if (active && ['running', 'paused'].includes(active.status) && matches(active.task)) {
+      return false
+    }
+    this.add(normalizeSubscriptionTask(candidate))
+    return true
+  }
+
+  removeSubscriptionDownload(subscription: subsribeType) {
+    const key = subscriptionKey(subscription)
+    const task = this.tasks.find((item) => !item.repairOnly && !item.fromCatalogScan && subscriptionKey(item) === key)
+    if (task) this.remove({ taskId: task.taskId })
+  }
+
   private enqueueChapterRepair(candidate: taskType): boolean {
-    const matches = (task: taskType) =>
-      task.repairOnly && task.website === candidate.website && task.name === candidate.name &&
-      task.langTag === candidate.langTag
-    if (this.tasks.some(matches) || (
-      this.runningTask && (this.runningTask.status === 'running' || this.runningTask.status === 'paused')
-      && matches(this.runningTask.task)
-    )) return false
+    if (this.findChapterRepair(candidate)) return false
     this.add(candidate)
     return true
+  }
+
+  private findChapterRepair(candidate: Pick<taskType, 'website' | 'name' | 'langTag'>) {
+    const matches = (task: taskType) => task.repairOnly &&
+      task.website === candidate.website && task.name === candidate.name &&
+      task.langTag === candidate.langTag
+    const active = this.runningTask
+    return this.tasks.find(matches) ??
+      (active && (active.status === 'running' || active.status === 'paused') && matches(active.task)
+        ? active.task
+        : undefined)
+  }
+
+  hasQueuedChapterRepair(candidate: Pick<taskType, 'website' | 'name' | 'langTag'>, chapters: ReadonlySet<string>) {
+    const task = this.findChapterRepair(candidate)
+    return Boolean(task && (!task.repairSelection || task.repairSelection.some(({ name }) => chapters.has(name))))
+  }
+
+  enqueueSelectedChapterRepair(candidate: taskType) {
+    const existing = this.findChapterRepair(candidate)
+    if (existing) {
+      const sameSelection = candidate.repairSelection?.every((chapter) =>
+        existing.repairSelection?.some((other) => other.name === chapter.name && other.backupId === chapter.backupId)
+      )
+      return { taskId: existing.taskId, conflict: !sameSelection, queued: false }
+    }
+    const task = ensureTaskIdentity(candidate)
+    this.add(task)
+    return { taskId: task.taskId, conflict: false, queued: true }
   }
 
   async run() {

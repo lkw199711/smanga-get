@@ -2,7 +2,7 @@ import { BaseSchema } from '@adonisjs/lucid/schema'
 
 export default class extends BaseSchema {
   async up() {
-    this.schema.createTable('manga_results', (table) => {
+    if (!await this.db.schema.hasTable('manga_results')) this.schema.createTable('manga_results', (table) => {
       table.increments('id')
       table.string('identity_key').notNullable().unique()
       table.string('website').notNullable().index()
@@ -28,7 +28,7 @@ export default class extends BaseSchema {
       table.timestamp('updated_at')
     })
 
-    this.schema.createTable('manga_chapters', (table) => {
+    if (!await this.db.schema.hasTable('manga_chapters')) this.schema.createTable('manga_chapters', (table) => {
       table.increments('id')
       table
         .integer('manga_result_id')

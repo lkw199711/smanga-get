@@ -20,6 +20,7 @@ import {
 import { isSameOrInside } from '../utils/manga-image-names.mjs'
 import {
   checkNumberedPageFiles,
+  countMissingPages,
   findGentlemanPageGaps,
   formatPageRanges,
   getPageFileNumber,
@@ -281,6 +282,7 @@ function comparePages(
     return {
       expected: expected instanceof Set ? expected.size : expected,
       actual: 0,
+      missingPageCount: expected instanceof Set ? expected.size : expected,
       missing: ['ZIP 内没有章节图片'],
       exact: false,
       warnings,
@@ -290,10 +292,11 @@ function comparePages(
   if (expected instanceof Set) {
     const absent = [...expected].filter((name) => !nonEmpty.has(name.toLowerCase()))
     const gaps = findGentlemanPageGaps(files)
-    warnings.push(...gaps)
+    warnings.push(...gaps.details)
     return {
       expected: expected.size,
       actual: expected.size - absent.length,
+      missingPageCount: absent.length,
       missing: absent,
       exact: absent.length === 0,
       warnings,
@@ -302,24 +305,24 @@ function comparePages(
 
   if (site === 'gentleman') {
     const gaps = findGentlemanPageGaps(files)
+    const emptyPages = empty.filter(
+      (name) => !isGentlemanNamedCover(name) && !nonEmpty.has(name.toLowerCase())
+    )
     const missing =
       expected === undefined
-        ? [
-            ...gaps,
-            ...empty.filter(
-              (name) => !isGentlemanNamedCover(name) && !nonEmpty.has(name.toLowerCase())
-            ),
-          ]
+        ? [...gaps.details, ...emptyPages]
         : actual < expected
           ? [`少 ${expected - actual} 张`]
           : []
     if (expected !== undefined) {
-      warnings.push(...gaps)
+      warnings.push(...gaps.details)
       if (actual > expected) warnings.push(`预期 ${expected} 张，本地 ${actual} 张`)
     }
+    const missingPageCount = expected !== undefined ? Math.max(0, expected - actual) : gaps.count + emptyPages.length
     return {
       expected,
       actual,
+      missingPageCount,
       missing,
       exact: actual === expected && files.length === expected,
       warnings,
@@ -347,6 +350,7 @@ function comparePages(
     return {
       expected,
       actual,
+      missingPageCount: expected === undefined ? undefined : Math.max(0, expected - actual),
       missing: expected !== undefined && actual < expected ? [`少 ${expected - actual} 张`] : [],
       exact: false,
       warnings,
@@ -360,6 +364,7 @@ function comparePages(
   return {
     expected,
     actual: report.localPages - report.emptyPages.length,
+    missingPageCount: countMissingPages(report.missingPages) + report.emptyPages.length,
     missing,
     exact: !missing.length,
     warnings,
@@ -432,6 +437,13 @@ export async function auditChapterImages(
       const result = comparePages(site, files, expected, artifact.archive)
       const hasMissingPages = result.missing.length > 0
       const checkImageSize = hasSmallChapterPage(files)
+      const audit = {
+        archive: artifact.archive ? path.basename(artifact.file) : undefined,
+        expectedPages: result.expected,
+        localPages: result.actual,
+        missingPages: result.missingPageCount,
+        details: [...result.missing, ...result.warnings],
+      }
       summary.checked++
       if (expected === undefined) summary.withoutCount++
       if (result.warnings.length > 0) {
@@ -458,7 +470,7 @@ export async function auditChapterImages(
       if (!artifact.archive) {
         if (artifact.book.root.role === 'download' && !(expected instanceof Set)) {
           const minimum = result.expected ?? (checkImageSize ? result.actual : undefined)
-          const created = markChapterForRepair(artifact.file, minimum, undefined, { checkImageSize })
+          const created = markChapterForRepair(artifact.file, minimum, undefined, { checkImageSize, website: site, audit })
           if (created) summary.marked++
           category = 'mark'
           details.push(created ? '已标记待修复' : '已有待修复标记')
@@ -579,7 +591,7 @@ export async function auditChapterImages(
           chapterPath,
           minimum,
           index === chapters.length - 1 ? archive : undefined,
-          { checkImageSize }
+          { checkImageSize, website: site, audit }
         )) {
           summary.marked++
           created = true

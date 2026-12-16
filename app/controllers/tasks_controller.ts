@@ -3,6 +3,7 @@ import { mangaTask } from '#api/task'
 import { subscribe_read } from '#api/subsribe'
 import type { subsribeType } from '#type/index.js'
 import { write_log } from '#utils/index'
+import { normalizeSubscriptionTask } from '#utils/source-manga-identity'
 import { repair_meta_queue, scan_broken_meta, clean_legacy_meta_dirs } from '../../start/init.js'
 import { normalizeImportedTasks } from '#api/task_import'
 import { imageAuditTasks, isImageAuditTask } from '#services/image-audit'
@@ -13,7 +14,7 @@ function addSubscribeTasks(website: string) {
     const tasks = subscribes.filter((item: subsribeType) => item.website === website)
 
     tasks.forEach((task: subsribeType) => {
-        mangaTask.add(task)
+        mangaTask.enqueueSubscriptionDownload(task)
     })
 
     return tasks.length
@@ -22,12 +23,16 @@ function addSubscribeTasks(website: string) {
 export default class TasksController {
 
     add({ request }: HttpContext) {
-        const { website, id, name, mangaUrl, moveEndSubscribe } = request.all()
+        const { website, id, name, mangaUrl, moveEndSubscribe, langTag, series_slug, chapterCount, adult } = request.all()
 
-        mangaTask.add({ website, id, name, 
+        mangaTask.add(normalizeSubscriptionTask({ website, id, name,
             url: mangaUrl, 
+            langTag,
+            series_slug,
+            chapterCount,
+            adult,
             moveEndSubscribe,
-            manual: true })
+            manual: true }))
 
         write_log(`[task]${website} ${id} ${name} 任务添加成功`)
 

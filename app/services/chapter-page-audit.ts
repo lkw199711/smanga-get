@@ -113,8 +113,12 @@ export function formatPageRanges(ranges: PageRange[]): string[] {
   return ranges.map(([first, last]) => (first === last ? `${first}` : `${first}-${last}`))
 }
 
+export function countMissingPages(ranges: PageRange[]): number {
+  return ranges.reduce((total, [first, last]) => total + last - first + 1, 0)
+}
+
 /** Gentleman 的长编号含话号，按组核对已有首尾之间的页码。 */
-export function findGentlemanPageGaps(files: PageFile[]): string[] {
+export function findGentlemanPageGaps(files: PageFile[]): { details: string[]; count: number } {
   const groups = new Map<string, Set<number>>()
   const schemes = new Set<string>()
   for (const { name } of files) {
@@ -125,26 +129,28 @@ export function findGentlemanPageGaps(files: PageFile[]): string[] {
     const plain = stem.match(/^(\d{1,3})(?:[a-z]|_[a-z][\w-]*)?$/i)
     const grouped = encoded ?? legacy
     const page = grouped?.[2] ?? plain?.[1]
-    if (page === undefined) return []
+    if (page === undefined) return { details: [], count: 0 }
 
     schemes.add(encoded ? 'encoded' : legacy ? 'legacy' : 'plain')
     // 同一个目录混用不同编码时，不能假定各自的页码属于同一序列。
-    if (schemes.size > 1) return []
+    if (schemes.size > 1) return { details: [], count: 0 }
     const group = grouped?.[1] ?? ''
     const pages = groups.get(group) ?? new Set<number>()
     pages.add(Number(page))
     groups.set(group, pages)
   }
 
-  const missing: string[] = []
+  const details: string[] = []
+  let count = 0
   for (const [group, pages] of groups) {
     const sorted = [...pages].sort((a, b) => a - b)
-    const ranges = formatPageRanges(getPageGaps(sorted, sorted[0], sorted[sorted.length - 1]))
+    const ranges = getPageGaps(sorted, sorted[0], sorted[sorted.length - 1])
     if (ranges.length > 0) {
-      missing.push(`${group ? `编号组 ${group} ` : ''}断号 ${ranges.join('、')}`)
+      details.push(`${group ? `编号组 ${group} ` : ''}断号 ${formatPageRanges(ranges).join('、')}`)
+      count += countMissingPages(ranges)
     }
   }
-  return missing
+  return { details, count }
 }
 
 export async function readChapterPageFiles(

@@ -81,7 +81,7 @@ export async function publishChapterWithArchives(
         names.size !== needed ||
         (numbered && (numbered.missingPages.length || numbered.extraPages.length)) ||
         (pages && [...pages.keys()].some((name) => !names.has(name))) ||
-        (archive.projection && !archive.projection.pages && findGentlemanPageGaps(files).length > 0) ||
+        (archive.projection && !archive.projection.pages && findGentlemanPageGaps(files).count > 0) ||
         archive.projection?.pages?.some((name) => !names.has(name))
       ) {
         throw new Error(`修复后的 ZIP 未通过完整性检查: ${target}`)
