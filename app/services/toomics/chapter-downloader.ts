@@ -1,4 +1,4 @@
-import { delay, end_app, isTaskPauseError, write_log, TaskAbortError } from '#utils/index'
+import { delay, isTaskPauseError, write_log, TaskAbortError } from '#utils/index'
 import { humanScroll, randomMouseMove, fastScroll } from '#utils/human'
 import { toomicsBrowser } from '#api/browser'
 import {
@@ -62,7 +62,6 @@ export class ToomicsChapterDownloader {
         write_log(`[chapter download] ${chapterName} 下载完成`)
         this.options.onProgress?.report(`${chapterName} 下载完成`)
         await delay(1000)
-        end_app()
         return result.imageCount
       }
 

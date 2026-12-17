@@ -1,6 +1,6 @@
 import fs from 'fs'
 import path from 'path'
-import { copy_folder, end_app, get_config, update_sync_cloud_time } from '#utils/index'
+import { copy_folder, get_config, update_sync_cloud_time } from '#utils/index'
 
 class SyncCloud {
   mangaFloder: string = ''
@@ -84,7 +84,6 @@ class SyncCloud {
 
         console.log('压缩完成', fileName)
         this.onProgress?.report(`${fileName} 同步完成`)
-        end_app()
       }
     }
     console.log('全部处理完成')

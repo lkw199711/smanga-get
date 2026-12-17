@@ -1,5 +1,5 @@
 import Axios from 'axios'
-import { exec } from 'child_process'
+import { execFileSync } from 'node:child_process'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
@@ -322,26 +322,32 @@ function isOneShotEnabled(value: unknown): boolean {
   )
 }
 
-export function end_app() {
-  if (isOneShotEnabled(get_config()?.endAfterSetCookie)) {
-    set_config({ endAfterSetCookie: false })
-    console.log('程序结束')
-    process.exit(0)
-  }
+export type TaskCompletionAction = 'exit' | 'shutdown'
+
+export function getTaskCompletionAction(): TaskCompletionAction | null {
+  const config = get_config()
+  if (isOneShotEnabled(config?.shutdownAfterSetCookie)) return 'shutdown'
+  if (isOneShotEnabled(config?.endAfterSetCookie)) return 'exit'
+  return null
 }
 
-export function shut_down() {
-  if (isOneShotEnabled(get_config()?.shutdownAfterSetCookie)) {
-    set_config({ shutdownAfterSetCookie: false })
-    console.log('关闭计算机')
-    // 关机命令
-    if (get_os() === 'Windows') {
-      exec('shutdown -s -t 0')
-    } else if (get_os() === 'Linux') {
-      exec('shutdown -h now')
+export function executeTaskCompletionAction(action: TaskCompletionAction) {
+  if (action === 'shutdown') {
+    const os = get_os()
+    if (os !== 'Windows' && os !== 'Linux') throw new Error('当前系统不支持自动关机')
+    const args = os === 'Windows' ? ['-s', '-t', '0'] : ['-h', 'now']
+    const { shutdownAfterSetCookie, endAfterSetCookie } = get_config()
+    set_config({ shutdownAfterSetCookie: false, endAfterSetCookie: false })
+    try {
+      execFileSync('shutdown', args, { timeout: 10000, windowsHide: true })
+    } catch (error) {
+      set_config({ shutdownAfterSetCookie, endAfterSetCookie })
+      throw error
     }
-    process.exit(0)
+  } else {
+    set_config({ endAfterSetCookie: false })
   }
+  process.exit(0)
 }
 
 export function s_delete(file: string) {

@@ -24,7 +24,6 @@ import { taskType } from '#type/index.js'
 import { subscribe_archive } from '#api/subsribe'
 import {
   copy_folder,
-  end_app,
   get_config,
   make_can_be_floder,
   write_log,
@@ -303,7 +302,7 @@ export default class Toomics {
         downloadedCount++
         // 逐章入库：记录本次实际下载的章节
         if (mangaResultId > 0) {
-          recordChapterDownload(
+          await recordChapterDownload(
             mangaResultId,
             { ...chapter.metadata, imageCount },
             downloadedCount
@@ -339,7 +338,6 @@ export default class Toomics {
       write_log(`[subscribe] ${this.mangaName} 完结订阅已归档`)
     }
 
-    end_app()
   }
 
   /**

@@ -1,6 +1,6 @@
 import type { HttpContext } from '@adonisjs/core/http'
-import { gentlemanBrowser, UseBrowser } from '#api/browser'
-import { mangaTask } from '#api/task'
+import { UseBrowser } from '#api/browser'
+import { getTaskQueue, mangaTask } from '#api/task'
 import {
   GENTLEMAN_AUTH_CHECK_URL,
   probeGentlemanAccess,
@@ -16,39 +16,58 @@ const targetUrls: Record<string, string> = {
   gentleman: GENTLEMAN_AUTH_CHECK_URL,
 }
 
-const manualAuthSessions = new Map<string, UseBrowser>()
+type ManualAuthSession = { browser: UseBrowser; finishing: boolean }
+const manualAuthSessions = new Map<string, ManualAuthSession>()
+
+function releaseSession(website: string, session: ManualAuthSession, authenticated = false) {
+  if (manualAuthSessions.get(website) !== session) return false
+  manualAuthSessions.delete(website)
+  return mangaTask.endManualAuth(getTaskQueue(website), authenticated)
+}
 
 function getWebsite(value: unknown) {
   return typeof value === 'string' && value.trim() ? value.trim() : 'toomics-sc'
 }
 
 export default class ManualAuthController {
+  get() {
+    return { websites: [...manualAuthSessions.keys()] }
+  }
+
   async start({ request, response }: HttpContext) {
     const website = getWebsite(request.input('website'))
+    let session: ManualAuthSession | undefined
+    let reserved = false
     try {
       const requestedUrl = request.input('url')
       const url = typeof requestedUrl === 'string' && requestedUrl.trim()
         ? requestedUrl.trim()
         : targetUrls[website]
 
-      if (!targetUrls[website]) {
+      if (!Object.hasOwn(targetUrls, website)) {
         return response.status(400).json({
           code: 400,
           message: `不支持的手动认证站点: ${website}`,
         })
       }
 
-      const activeSession = manualAuthSessions.get(website)
-      if (activeSession?.browser && (activeSession.browser as any).connected) {
-        return response.status(400).json({
-          code: 400,
-          message: `${website} 手动认证窗口已打开`,
+      if (!mangaTask.beginManualAuth(getTaskQueue(website))) {
+        return response.status(409).json({
+          code: 409,
+          message: '站点正在使用浏览器，或当前没有空闲名额，请稍后重试',
         })
       }
+      reserved = true
 
       const browser = new UseBrowser({ website })
-      manualAuthSessions.set(website, browser)
+      session = { browser, finishing: false }
+      manualAuthSessions.set(website, session)
       await browser.start_manual_auth(url)
+      const activeSession = session
+      if (!browser.browser?.connected) throw new Error('手动认证窗口已关闭')
+      browser.browser.once('disconnected', () => {
+        if (!activeSession.finishing) releaseSession(website, activeSession)
+      })
       write_log(`[manual auth] ${website} 手动认证已打开: ${url}`)
 
       return {
@@ -57,7 +76,13 @@ export default class ManualAuthController {
         data: { website, url },
       }
     } catch (e: any) {
-      manualAuthSessions.delete(website)
+      if (session) {
+        session.finishing = true
+        await session.browser.close().catch(() => {})
+        releaseSession(website, session)
+      } else if (reserved) {
+        mangaTask.endManualAuth(getTaskQueue(website))
+      }
       return response.status(500).json({
         code: 500,
         message: `打开手动认证失败: ${e.message}`,
@@ -67,15 +92,16 @@ export default class ManualAuthController {
 
   async finish({ request, response }: HttpContext) {
     const website = getWebsite(request.input('website'))
+    const session = manualAuthSessions.get(website)
+    if (!session || session.finishing) {
+      return response.status(400).json({
+        code: 400,
+        message: `${website} 没有可以完成的手动认证`,
+      })
+    }
+    session.finishing = true
     try {
-      const browser = manualAuthSessions.get(website)
-
-      if (!browser) {
-        return response.status(400).json({
-          code: 400,
-          message: `${website} 手动认证窗口未打开`,
-        })
-      }
+      const { browser } = session
 
       if (website === 'gentleman') {
         const result = await probeGentlemanAccess(browser)
@@ -92,16 +118,8 @@ export default class ManualAuthController {
       }
 
       await browser.finish_manual_auth()
-      manualAuthSessions.delete(website)
+      const resumed = releaseSession(website, session, website !== 'toomics-sc' && website !== 'toomics-tc')
       write_log(`[manual auth] ${website} cookie 已保存并关闭浏览器`)
-
-      let resumed = false
-      if (website === 'gentleman') {
-        // 共享实例可能仍持有旧 Cookie；关闭后恢复队列会从文件重新加载。
-        await gentlemanBrowser.close().catch(() => {})
-        resumed = mangaTask.resume()
-        if (resumed) write_log('[manual auth] Gentleman 登录成功，已自动恢复暂停任务')
-      }
 
       return {
         code: 200,
@@ -115,6 +133,9 @@ export default class ManualAuthController {
         code: 500,
         message: `完成手动认证失败: ${e.message}`,
       })
+    } finally {
+      session.finishing = false
+      if (!session.browser.browser?.connected) releaseSession(website, session)
     }
   }
 }

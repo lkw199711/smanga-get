@@ -1,7 +1,8 @@
 import * as fs from 'fs'
 import { downloadImage } from '#api/bilibili'
 import { subsribeType } from '#type/index.js'
-import { delay, end_app, saveBase64Image, write_log, get_config, make_can_be_floder } from '#utils/index'
+import { delay, saveBase64Image, write_log, get_config, make_can_be_floder } from '#utils/index'
+import { closeChromium, recordTaskCookieSave } from '#api/browser'
 import { betweenChapterDelay } from '#utils/human'
 import puppeteer from 'rebrowser-puppeteer'
 import path from 'path'
@@ -56,7 +57,7 @@ export default class Bilibili {
         this.mangaId = Number(params.id)
         this.mangaName = params.name
         this.downloadLockedMeta = config.downloadLockedMeta
-        this.cookieFile = config?.cookieFile
+        this.cookieFile = config?.cookieFile || 'data/cookies/bilibili-cookies.json'
         this.scrollStep = config?.scrollStep || 1000
         this.scrollDelay = config?.scrollDelay || 500
         this.downloadPath = path.join(config?.downloadPath || '', this.website);
@@ -67,8 +68,23 @@ export default class Bilibili {
      * @description: 开始下载
      */
     async start() {
-        await this.init()
+        try {
+            await this.init()
+            await this.download()
+        } finally {
+            const browser = this.browser
+            this.browser = null
+            this.page = null
+            this.chapterPage = null
+            if (browser) {
+                await closeChromium(browser).catch((error) => {
+                    write_log(`[bilibili] 关闭浏览器失败: ${error.message}`)
+                })
+            }
+        }
+    }
 
+    private async download() {
         console.log(this.mangaName + ' 正在分析')
 
         if (!this.browser) return
@@ -204,13 +220,10 @@ export default class Bilibili {
             }
             // 逐章入库：记录本次实际下载的章节
             if (mangaResultId > 0) {
-              recordChapterDownload(mangaResultId, { name: chapter.title, date: chapter.publishDate, cover: chapter.cover, isFree: chapter.isFree }, chapter.ord).catch(() => {})
+              await recordChapterDownload(mangaResultId, { name: chapter.title, date: chapter.publishDate, cover: chapter.cover, isFree: chapter.isFree }, chapter.ord).catch(() => {})
             }
             await betweenChapterDelay()
         }
-
-        this.chapterPage?.close()
-        this.page.close()
 
         // 逐章入库已在下载循环中完成，无需再调 tryIndexMangaMetaFile
 
@@ -538,9 +551,10 @@ export default class Bilibili {
     async set_cookie() {
         if (!this.browser) return;
         const cookies = await this.browser.cookies()
+        fs.mkdirSync(path.dirname(this.cookieFile), { recursive: true })
         fs.writeFileSync(this.cookieFile, JSON.stringify(cookies, null, 2));
         console.log('bilibili-cookie更新成功', new Date().toLocaleString());
-        end_app()
+        recordTaskCookieSave()
     }
 
     get_order(ord: number) {

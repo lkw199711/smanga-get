@@ -1,9 +1,9 @@
 import fs from 'node:fs'
 import { test } from '@japa/runner'
 import { MangaTask, task_read, task_remove, task_write } from '#api/task'
-import { omegascansBrowser } from '#api/browser'
+import { omegascansBrowser, recordTaskCookieSave } from '#api/browser'
 import type { taskType } from '#type/index.js'
-import { TaskAbortError, TaskPauseError } from '#utils/index'
+import { get_config, replace_config, set_config, TaskAbortError, TaskPauseError } from '#utils/index'
 import { getTestDataFile, resetTestDataDir } from '#tests/helpers/test_data_dir'
 
 function makeTask(params: Partial<taskType> = {}): taskType {
@@ -34,6 +34,10 @@ function usePassThroughScheduler(taskQueue: MangaTask) {
       return true
     },
   }
+}
+
+function nextTurn() {
+  return new Promise<void>((resolve) => setImmediate(resolve))
 }
 
 test.group('task queue', (group) => {
@@ -198,4 +202,141 @@ test.group('task queue', (group) => {
     assert.isNull(omegascansBrowser.browser)
     assert.equal(taskQueue.get().length, 0)
   })
+
+  test('并行最多占用三个名额，同站点串行，关闭并行时等待现有任务收尾', async ({ assert }) => {
+    const started: string[] = []
+    const toomics = Promise.withResolvers<void>()
+    const omegascans = Promise.withResolvers<void>()
+    const gentleman = Promise.withResolvers<void>()
+    const gates = new Map([
+      ['下载', toomics],
+      ['OmegaScans', omegascans],
+      ['Gentleman', gentleman],
+    ])
+    const queue = new MangaTask([
+      makeTask({ website: 'toomics', name: '下载' }),
+      makeTask({ website: 'toomics-update-sc', id: 0, name: '扫描' }),
+      makeTask({ website: 'omegascans', name: 'OmegaScans' }),
+      makeTask({ website: 'gentleman', name: 'Gentleman' }),
+      makeTask({ website: 'bilibili', name: 'Bilibili' }),
+    ], (task) => ({
+      async start() {
+        started.push(task.name)
+        await gates.get(task.name)?.promise
+      },
+    }))
+    usePassThroughScheduler(queue)
+
+    const finished = queue.run()
+    await nextTurn()
+    assert.equal(queue.mode, 'serial')
+    assert.deepEqual(started, ['下载'])
+
+    queue.setParallel(true)
+    await nextTurn()
+    assert.deepEqual(started, ['下载', 'OmegaScans', 'Gentleman'])
+    assert.equal(queue.snapshot().occupied, 3)
+    assert.isFalse(queue.beginManualAuth('bilibili'))
+    assert.equal(queue.snapshot().queues.find(({ key }) => key === 'toomics')?.waiting[0].name, '扫描')
+
+    queue.setParallel(false)
+    omegascans.resolve()
+    gentleman.resolve()
+    await nextTurn()
+    assert.equal(queue.mode, 'draining')
+    assert.deepEqual(started, ['下载', 'OmegaScans', 'Gentleman'])
+
+    toomics.resolve()
+    await finished
+    assert.equal(queue.mode, 'serial')
+    assert.deepEqual(started, ['下载', 'OmegaScans', 'Gentleman', '扫描', 'Bilibili'])
+  })
+
+  test('站点排序和清空仅影响本站等待任务，认证期间其他站点继续执行', async ({ assert }) => {
+    const busy = Promise.withResolvers<void>()
+    const started: string[] = []
+    const queue = new MangaTask([
+      makeTask({ website: 'gentleman', name: '待认证' }),
+      makeTask({ website: 'toomics', name: '下载中' }),
+      makeTask({ website: 'toomics-update-tc', name: '扫描' }),
+      makeTask({ website: 'gentleman', name: '等待甲' }),
+      makeTask({ website: 'gentleman', name: '等待乙' }),
+    ], (task) => ({
+      async start() {
+        started.push(task.name)
+        if (task.name === '下载中') await busy.promise
+        if (task.name === '待认证' && started.filter((name) => name === task.name).length === 1) {
+          throw new TaskPauseError('请登录', { resumeTask: true })
+        }
+      },
+    }))
+    usePassThroughScheduler(queue)
+    queue.setParallel(true)
+    await nextTurn()
+
+    assert.equal(queue.getRunning('gentleman')?.status, 'paused')
+    assert.equal(queue.getRunning('toomics')?.status, 'running')
+    const gentleman = queue.snapshot().queues.find(({ key }) => key === 'gentleman')!
+    assert.deepEqual(gentleman.waiting.map(({ name }) => name), ['等待甲', '等待乙'])
+    queue.reorder([...gentleman.waiting].reverse(), 'gentleman')
+    assert.deepEqual(queue.get().map(({ name }) => name), ['待认证', '扫描', '等待乙', '等待甲'])
+    queue.clear('gentleman')
+    assert.deepEqual(queue.get().map(({ name }) => name), ['待认证', '扫描'])
+
+    assert.isTrue(queue.beginManualAuth('gentleman'))
+    assert.isFalse(queue.beginManualAuth('toomics'))
+    busy.resolve()
+    await queue.run()
+    assert.deepEqual(started, ['待认证', '下载中', '扫描'])
+
+    assert.isTrue(queue.endManualAuth('gentleman', true))
+    await queue.run()
+    assert.deepEqual(started, ['待认证', '下载中', '扫描', '待认证'])
+  })
+
+  for (const action of ['exit', 'shutdown'] as const) {
+    test(`${action} 等待人工认证和所有站点收尾，且只执行一次`, async ({ assert }) => {
+      const originalConfig = get_config()
+      set_config({ endAfterSetCookie: true, shutdownAfterSetCookie: action === 'shutdown' })
+      const started: string[] = []
+      const actions: string[] = []
+      const close = Promise.withResolvers<void>()
+      const queue = new MangaTask([
+        makeTask({ website: 'gentleman', name: '待认证' }),
+        makeTask({ website: 'omegascans', name: '保存 Cookie' }),
+      ], (task) => ({
+        async start() {
+          started.push(task.name)
+          if (task.name === '待认证' && started.filter((name) => name === task.name).length === 1) {
+            throw new TaskPauseError('请登录', { resumeTask: true })
+          }
+          if (task.name === '保存 Cookie') recordTaskCookieSave()
+        },
+      }), (requestedAction) => { actions.push(requestedAction) })
+      usePassThroughScheduler(queue)
+      omegascansBrowser.browser = {
+        connected: true,
+        async close() { await close.promise },
+      } as any
+
+      try {
+        queue.setParallel(true)
+        await nextTurn()
+        assert.equal(queue.snapshot().completionAction, action)
+        assert.isTrue(queue.beginManualAuth('gentleman'))
+        assert.isTrue(queue.endManualAuth('gentleman', true))
+        await nextTurn()
+        assert.deepEqual(actions, [])
+        close.resolve()
+        await queue.run()
+        await queue.run()
+        assert.deepEqual(actions, [action])
+        assert.deepEqual(started, ['待认证', '保存 Cookie', '待认证'])
+      } finally {
+        close.resolve()
+        await queue.run()
+        replace_config(originalConfig ?? {})
+      }
+    })
+  }
 })

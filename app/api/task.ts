@@ -6,10 +6,10 @@ import { normalizeSubscriptionTask, subscriptionKey } from '#utils/source-manga-
 import {
   bilibiliBrowser,
   gentlemanBrowser,
-  getCookieSavesForShutdown,
   omegascansBrowser,
   toomicsBrowser,
   toomicsBrowserNoUser,
+  trackTaskCookieSave,
 } from '#api/browser'
 import Bilibili from '#services/bilibili'
 import OmegaScansUpdate from '#services/omegascans-update'
@@ -31,10 +31,11 @@ import {
   captureErrorSnapshot,
   dataRoot,
   get_config,
+  getTaskCompletionAction,
   isTaskAbortError,
   isTaskPauseError,
   isTaskSkipError,
-  shut_down,
+  executeTaskCompletionAction,
   write_log,
 } from '#utils/index'
 
@@ -60,6 +61,22 @@ let priorityCache: PriorityCache = {
 /** 判断是否为 toomics 相关网站的任务 */
 function isToomicsWebsite(website: string): boolean {
   return website === 'toomics' || website.startsWith('toomics-')
+}
+
+export const taskSites = ['toomics', 'omegascans', 'gentleman', 'bilibili'] as const
+export type TaskQueueKey = 'manga' | (typeof taskSites)[number]
+const parallelLimit = 3
+
+export function getTaskQueue(website: string): TaskQueueKey {
+  if (typeof website !== 'string') return 'manga'
+  return taskSites.find((site) =>
+    website === site || website.startsWith(`${site}-`) ||
+    website === `sync-${site}` || website.startsWith(`sync-${site}-`)
+  ) ?? 'manga'
+}
+
+export function isTaskQueueKey(value: unknown): value is TaskQueueKey {
+  return value === 'manga' || taskSites.some((site) => site === value)
 }
 
 /** 读取 toomics.priority 配置（同步，纯文件读取） */
@@ -372,38 +389,38 @@ async function closeBrowser(name: string, browserManager: { close(): Promise<voi
 }
 
 export async function close_all_browsers() {
-  // 一个队列批次结束后不沿用“上一部无更新”的免检查许可，避免下一批任务
-  // 在相隔较久后仍跳过首次登录/网络检查。
-  resetGentlemanAccessProbeDecision()
-  await Promise.all([
-    closeBrowser('toomics', toomicsBrowser),
-    closeBrowser('bilibili', bilibiliBrowser),
-    closeBrowser('toomics-no-user', toomicsBrowserNoUser),
-    closeBrowser('omegascans', omegascansBrowser),
-    closeBrowser('gentleman', gentlemanBrowser),
-  ])
+  await Promise.all(taskSites.map(closeSiteBrowsers))
 }
 
-class Task {
-  tasks: taskType[] = []
-  running = false
-  protected runningTask: runningTaskType | null = null
-
-  constructor(tasks: taskType[]) {
-    this.tasks = tasks.map((task) => ensureTaskIdentity(task))
+async function closeSiteBrowsers(site: TaskQueueKey) {
+  switch (site) {
+    case 'toomics':
+      await Promise.all([
+        closeBrowser('toomics', toomicsBrowser),
+        closeBrowser('toomics-no-user', toomicsBrowserNoUser),
+      ])
+      break
+    case 'bilibili':
+      await closeBrowser(site, bilibiliBrowser)
+      break
+    case 'omegascans':
+      await closeBrowser(site, omegascansBrowser)
+      break
+    case 'gentleman':
+      resetGentlemanAccessProbeDecision()
+      await closeBrowser(site, gentlemanBrowser)
+      break
   }
+}
 
-  run(): void | Promise<void> {}
-
-  get() {
-    return this.tasks
-  }
+class TaskProgress {
+  private runningTask: runningTaskType
 
   getRunning() {
     return this.runningTask
   }
 
-  protected startCurrentTask(task: taskType, stage = '准备执行') {
+  constructor(task: taskType, stage = '准备执行') {
     const now = new Date().toISOString()
     this.runningTask = {
       status: 'running',
@@ -419,9 +436,8 @@ class Task {
     }
   }
 
-  protected setProgress(progress: Partial<Omit<taskProgressType, 'updatedAt'>>) {
-    if (!this.runningTask) return
-
+  setProgress(progress: Partial<Omit<taskProgressType, 'updatedAt'>>) {
+    if (this.runningTask.status !== 'running') return
     const now = new Date().toISOString()
     this.runningTask = {
       ...this.runningTask,
@@ -436,37 +452,11 @@ class Task {
   }
 
   /**
-   * 创建固定总数的进度报告器。
-   *
-   * 目前多数 service 使用 createChapterReporter；此方法保留给已知总数的任务。
-   */
-  protected createProgressReporter(total: number) {
-    let completedCount = 0
-    const startPercent = 5
-    const endPercent = 95
-
-    return (message: string) => {
-      completedCount++
-      const percent =
-        total > 0
-          ? startPercent + ((endPercent - startPercent) * completedCount) / total
-          : startPercent
-      this.setProgress({
-        percent: Math.round(percent),
-        stage: '下载中',
-        message,
-        current: completedCount,
-        total,
-      })
-    }
-  }
-
-  /**
    * 创建可动态设置章节总数的进度报告器。
    *
    * service 可先调用 setTotal 设置总章节数，再通过 report/subProgress 推进进度。
    */
-  protected createChapterReporter(stage = '下载中'): ChapterReporter {
+  createChapterReporter(stage = '下载中'): ChapterReporter {
     let completedCount = 0
     let totalChapters = 0
     const startPercent = 5
@@ -509,13 +499,7 @@ class Task {
     }
   }
 
-  protected updateMessage(message: string) {
-    this.setProgress({ message })
-  }
-
-  protected finishCurrentTask(message = '任务执行完成') {
-    if (!this.runningTask) return
-
+  finishCurrentTask(message = '任务执行完成') {
     const now = new Date().toISOString()
     this.runningTask = {
       ...this.runningTask,
@@ -531,9 +515,7 @@ class Task {
     }
   }
 
-  protected failCurrentTask(error: unknown) {
-    if (!this.runningTask) return
-
+  failCurrentTask(error: unknown) {
     const message = getErrorMessage(error)
     const now = new Date().toISOString()
     this.runningTask = {
@@ -550,9 +532,7 @@ class Task {
     }
   }
 
-  protected pauseCurrentTask(error: unknown) {
-    if (!this.runningTask) return
-
+  pauseCurrentTask(error: unknown) {
     const message = getErrorMessage(error)
     const now = new Date().toISOString()
     this.runningTask = {
@@ -569,8 +549,105 @@ class Task {
     }
   }
 
-  protected clearCurrentTask() {
-    this.runningTask = null
+}
+
+export class MangaTask {
+  // 保留全局顺序供串行模式使用，各站点从这份列表读取各自的待办任务。
+  private tasks: taskType[]
+  private workers = new Map<TaskQueueKey, Promise<void>>()
+  private progress = new Map<TaskQueueKey, TaskProgress>()
+  private lastSite: TaskQueueKey | null = null
+  private stopped = new Set<TaskQueueKey>()
+  private paused = new Set<TaskQueueKey>()
+  private manualAuth = new Set<TaskQueueKey>()
+  private parallel = false
+  private draining = false
+  private finalizing = false
+  private loop: Promise<void> | null = null
+  private savedCookie = false
+  private retryCounts = new Map<string, number>()
+  private serviceFactory: TaskServiceFactory
+  private passThrough = new PassThroughScheduler()
+  scheduler: TaskScheduler
+
+  constructor(
+    tasks: taskType[],
+    serviceFactory?: TaskServiceFactory,
+    private complete: typeof executeTaskCompletionAction = executeTaskCompletionAction
+  ) {
+    this.tasks = tasks.map(ensureTaskIdentity)
+    this.serviceFactory = serviceFactory ?? ((task, reporter) =>
+      createTaskService(task, reporter, (candidate) => this.enqueueChapterRepair(candidate)))
+    this.scheduler = new AntiBotScheduler()
+  }
+
+  get running() {
+    return this.loop !== null
+  }
+
+  get() {
+    return this.tasks
+  }
+
+  getRunning(site?: TaskQueueKey) {
+    const key = site ?? this.paused.values().next().value ?? this.lastSite
+    return key ? this.progress.get(key)?.getRunning() ?? null : null
+  }
+
+  hasActiveTask(matches: (task: taskType) => boolean) {
+    return [...this.progress.values()].some((item) => {
+      const active = item.getRunning()
+      return (active.status === 'running' || active.status === 'paused') && matches(active.task)
+    })
+  }
+
+  setParallel(enabled: boolean) {
+    if (enabled === this.parallel) return
+    this.parallel = enabled
+    this.draining = !enabled && (this.workers.size > 0 || this.occupied > 1)
+    void this.run()
+  }
+
+  get mode() {
+    if (this.draining) return 'draining'
+    return this.parallel ? 'parallel' : 'serial'
+  }
+
+  private get occupied() {
+    return this.workers.size + this.manualAuth.size
+  }
+
+  private get completionAction() {
+    return this.savedCookie ? getTaskCompletionAction() : null
+  }
+
+  snapshot() {
+    const serial = this.mode === 'serial'
+    const waiting = this.tasks.filter((task) => !this.isPausedTask(task))
+    const queues = (['manga', ...taskSites] as const).map((key) => {
+      const global = key === 'manga' && serial
+      return {
+        key,
+        waiting: global ? waiting : serial ? [] : waiting.filter((task) => getTaskQueue(task.website) === key),
+        current: global ? this.getRunning() : serial ? null : this.getRunning(key),
+        stopped: global ? this.stopped.size > 0 : this.stopped.has(key),
+        authenticating: global ? this.manualAuth.size > 0 : this.manualAuth.has(key),
+      }
+    })
+    return {
+      mode: this.mode,
+      queues,
+      occupied: this.occupied,
+      limit: serial ? 1 : parallelLimit,
+      waiting: waiting.length,
+      paused: this.paused.size,
+      completionAction: this.completionAction,
+    }
+  }
+
+  private isPausedTask(task: taskType) {
+    const site = getTaskQueue(task.website)
+    return this.paused.has(site) && this.getRunning(site)?.task.taskId === task.taskId
   }
 
   add(task: taskType) {
@@ -583,6 +660,12 @@ class Task {
       this.tasks.push(identityTask)
     }
 
+    const site = getTaskQueue(task.website)
+    if (this.parallel) {
+      if (!this.workers.has(site)) this.stopped.delete(site)
+    } else if (this.workers.size === 0) {
+      this.stopped.clear()
+    }
     void this.run()
   }
 
@@ -628,28 +711,321 @@ class Task {
 
     if (index !== -1) {
       this.tasks.splice(index, 1)
+      if (this.completionAction) void this.run()
     }
   }
 
-  reorder(tasks: taskType[]) {
-    this.tasks = reorderTasks(this.tasks, tasks)
-
-    return this.tasks
+  reorder(tasks: taskType[], queue?: TaskQueueKey) {
+    const matches = (task: taskType) => !this.isPausedTask(task) &&
+      (queue === undefined || getTaskQueue(task.website) === queue)
+    const reordered = reorderTasks(this.tasks.filter(matches), tasks)
+    let index = 0
+    this.tasks = this.tasks.map((task) => matches(task) ? reordered[index++] : task)
+    return reordered
   }
 
-  clear() {
-    this.tasks = []
+  clear(queue?: TaskQueueKey) {
+    this.tasks = this.tasks.filter((task) =>
+      this.isPausedTask(task) || (queue !== undefined && getTaskQueue(task.website) !== queue)
+    )
+    void this.run()
   }
+
+  enqueueSubscriptionDownload(candidate: taskType): boolean {
+    const key = subscriptionKey(candidate)
+    const matches = (task: taskType) => !task.repairOnly && subscriptionKey(task) === key
+    const queued = this.tasks.find(matches)
+    if (queued) {
+      if (candidate.fromCatalogScan) queued.fromCatalogScan = true
+      return false
+    }
+    if (this.hasActiveTask(matches)) return false
+    this.add(normalizeSubscriptionTask(candidate))
+    return true
+  }
+
+  removeSubscriptionDownload(subscription: subsribeType) {
+    const key = subscriptionKey(subscription)
+    const task = this.tasks.find((item) => !item.repairOnly && !item.fromCatalogScan && subscriptionKey(item) === key)
+    if (task) this.remove({ taskId: task.taskId })
+  }
+
+  private enqueueChapterRepair(candidate: taskType): boolean {
+    if (this.findChapterRepair(candidate)) return false
+    this.add(candidate)
+    return true
+  }
+
+  private findChapterRepair(candidate: Pick<taskType, 'website' | 'name' | 'langTag'>) {
+    const matches = (task: taskType) => task.repairOnly &&
+      task.website === candidate.website && task.name === candidate.name &&
+      task.langTag === candidate.langTag
+    const active = this.getRunning(getTaskQueue(candidate.website))
+    return this.tasks.find(matches) ??
+      (active && (active.status === 'running' || active.status === 'paused') && matches(active.task)
+        ? active.task
+        : undefined)
+  }
+
+  hasQueuedChapterRepair(candidate: Pick<taskType, 'website' | 'name' | 'langTag'>, chapters: ReadonlySet<string>) {
+    const task = this.findChapterRepair(candidate)
+    return Boolean(task && (!task.repairSelection || task.repairSelection.some(({ name }) => chapters.has(name))))
+  }
+
+  enqueueSelectedChapterRepair(candidate: taskType) {
+    const existing = this.findChapterRepair(candidate)
+    if (existing) {
+      const sameSelection = candidate.repairSelection?.every((chapter) =>
+        existing.repairSelection?.some((other) => other.name === chapter.name && other.backupId === chapter.backupId)
+      )
+      return { taskId: existing.taskId, conflict: !sameSelection, queued: false }
+    }
+    const task = ensureTaskIdentity(candidate)
+    this.add(task)
+    return { taskId: task.taskId, conflict: false, queued: true }
+  }
+
+  run(): Promise<void> {
+    this.loop ??= Promise.resolve()
+      .then(() => this.drain())
+      .catch((error) => safeLog(`[MangaTask] 调度失败: ${getErrorMessage(error)}`))
+      .finally(() => {
+        this.loop = null
+        if (this.workers.size) void this.run()
+      })
+    this.dispatch()
+    return this.loop
+  }
+
+  beginManualAuth(site: TaskQueueKey) {
+    if (
+      this.finalizing || this.draining || this.occupied >= (this.parallel ? parallelLimit : 1) ||
+      this.workers.has(site) || this.manualAuth.has(site)
+    ) return false
+
+    this.manualAuth.add(site)
+    return true
+  }
+
+  endManualAuth(site: TaskQueueKey, authenticated = false) {
+    this.manualAuth.delete(site)
+    const resumed = authenticated && this.resume(site)
+    void this.run()
+    return resumed
+  }
+
+  resume(site = this.paused.values().next().value): boolean {
+    if (!site || this.workers.has(site) || !this.paused.has(site)) return false
+    const taskId = this.getRunning(site)?.task.taskId
+    const index = this.tasks.findIndex((task) => task.taskId === taskId)
+    if (index >= 0) this.tasks.unshift(...this.tasks.splice(index, 1))
+    this.paused.delete(site)
+    this.progress.delete(site)
+    void this.run()
+    return true
+  }
+
+  private canRun(site: TaskQueueKey) {
+    return !this.paused.has(site) && !this.stopped.has(site) && !this.manualAuth.has(site)
+  }
+
+  private dispatch() {
+    if (this.finalizing) return
+    if (this.draining && this.workers.size === 0 && this.occupied <= 1) this.draining = false
+    if (this.draining || (!this.parallel && (this.paused.size || this.stopped.size))) return
+
+    const limit = this.parallel ? parallelLimit : 1
+    while (this.occupied < limit) {
+      const index = this.tasks.findIndex((task) => {
+        const site = getTaskQueue(task.website)
+        return this.canRun(site) && !this.workers.has(site)
+      })
+      if (index === -1) break
+
+      const [task] = this.tasks.splice(index, 1)
+      const site = getTaskQueue(task.website)
+      this.workers.set(site, Promise.resolve()
+        .then(() => this.runSite(site, task))
+        .catch((error) => safeLog(`[MangaTask] ${site} 队列失败: ${getErrorMessage(error)}`))
+        .finally(() => this.workers.delete(site))
+        .then(() => undefined))
+    }
+  }
+
+  private async drain() {
+    while (true) {
+      this.dispatch()
+      if (this.workers.size) {
+        await Promise.race(this.workers.values())
+        continue
+      }
+
+      if (this.tasks.length || this.paused.size || this.manualAuth.size) return
+      this.finalizing = true
+      try {
+        await close_all_browsers()
+        if (this.tasks.length) continue
+        const action = this.completionAction
+        this.savedCookie = false
+        if (!this.stopped.size) {
+          this.progress.clear()
+          this.lastSite = null
+        }
+        if (action) await this.complete(action)
+        return
+      } finally {
+        this.finalizing = false
+      }
+    }
+  }
+
+  private async runSite(site: TaskQueueKey, firstTask: taskType) {
+    const scheduler = site === 'toomics' || !(this.scheduler instanceof AntiBotScheduler)
+      ? this.scheduler
+      : this.passThrough
+    let task: taskType | undefined = firstTask
+
+    try {
+      while (task) {
+        const progress = new TaskProgress(task, '等待调度')
+        this.progress.set(site, progress)
+        this.lastSite = site
+        const result = await this.runTask(task, progress, scheduler)
+        if (result === 'paused') {
+          this.paused.add(site)
+          break
+        }
+        if (result === 'aborted' || !scheduler.shouldContinue()) {
+          this.stopped.add(site)
+          break
+        }
+        task = this.takeNextForSite(site)
+      }
+    } finally {
+      await closeSiteBrowsers(site)
+    }
+  }
+
+  private takeNextForSite(site: TaskQueueKey) {
+    if (this.draining || (!this.parallel && (this.paused.size || this.stopped.size))) return
+    const index = this.parallel
+      ? this.tasks.findIndex((task) => {
+        const key = getTaskQueue(task.website)
+        return this.canRun(key) && (key === site || !this.workers.has(key))
+      })
+      : 0
+    const next = this.tasks[index]
+    if (next && getTaskQueue(next.website) === site) return this.tasks.splice(index, 1)[0]
+  }
+
+  private async runTask(task: taskType, progress: TaskProgress, scheduler: TaskScheduler): Promise<TaskRunResult> {
+    let result: TaskRunResult = 'failed'
+    let shouldRunCleanup = true
+
+    try {
+      await scheduler.beforeTask(task)
+      progress.setProgress({
+        stage: '准备任务服务',
+        message: `${task.website} ${task.name || task.id} 正在准备`,
+      })
+
+      const stage = isImageAuditTask(task.website) ? '检测中'
+        : isChapterRepairDownloadTask(task.website) ? '扫描修复标记' : undefined
+      const reporter = progress.createChapterReporter(stage)
+      const taskService = await this.serviceFactory(task, reporter)
+
+      if (!taskService) {
+        const error = new Error(`未知网站: ${task.website}`)
+        write_log(`[MangaTask] ${error.message}`)
+        progress.failCurrentTask(error)
+        return result
+      }
+
+      reporter.message(`${task.website} ${task.name || task.id} 正在执行`)
+      await trackTaskCookieSave(() => { this.savedCookie = true }, () => taskService.start())
+
+      result = 'success'
+      this.clearRetryCount(task)
+      progress.finishCurrentTask()
+
+      return result
+    } catch (error) {
+      // ── 错误现场截图（由队列层统一管理）──
+      const debugPage = (error as any)?.debugPage
+      if (debugPage) {
+        const label = (error as any).name === 'TaskPauseError' ? 'mobile-verify' : 'abort'
+        await captureErrorSnapshot(debugPage, label).catch(() => {})
+        await debugPage.close().catch(() => {})
+      }
+
+      if (isTaskPauseError(error)) {
+        result = 'paused'
+        shouldRunCleanup = false
+        if (error.resumeTask === true) {
+          this.tasks.unshift(task)
+        }
+        progress.pauseCurrentTask(error)
+        write_log(`[Task] ${task.id} ${task.name} 任务已暂停: ${getErrorMessage(error)}`)
+        return result
+      }
+
+      if (isTaskSkipError(error)) {
+        result = 'failed'
+        this.clearRetryCount(task)
+        progress.failCurrentTask(error)
+        write_log(`[Task] 跳过任务: ${getErrorMessage(error)}`)
+        return result
+      }
+
+      if (isTaskAbortError(error)) {
+        result = 'aborted'
+        progress.failCurrentTask(error)
+        write_log(`[Task] 检测到异常状态，停止当前任务: ${getErrorMessage(error)}`)
+        return result
+      }
+
+      progress.failCurrentTask(error)
+      write_log(`[Task] ${task.id} ${task.name} 任务执行失败: ${getErrorMessage(error)}`)
+      this.requeueFailedTask(task)
+
+      return result
+    } finally {
+      if (shouldRunCleanup) {
+        await scheduler.afterTask(task, result === 'success').catch((error) => {
+          safeLog(`[MangaTask] 调度器 afterTask 执行失败: ${getErrorMessage(error)}`)
+        })
+      }
+    }
+  }
+
+  private requeueFailedTask(task: taskType) {
+    const retryKey = getTaskIdentity(task)
+    const retryCount = (this.retryCounts.get(retryKey) ?? 0) + 1
+
+    if (retryCount > maxRetryCount) {
+      write_log(`[Task] ${task.id} ${task.name} 任务重试超过${maxRetryCount}次，跳过`)
+      this.retryCounts.delete(retryKey)
+      return
+    }
+
+    this.retryCounts.set(retryKey, retryCount)
+    // 重试任务也按优先级插入
+    if (isToomicsWebsite(task.website ?? '') && taskHasRealMangaId(task)) {
+      this.insertByPriority(task)
+    } else {
+      this.tasks.push(task)
+    }
+  }
+
+  private clearRetryCount(task: taskType) {
+    this.retryCounts.delete(getTaskIdentity(task))
+  }
+
 }
 
-/**
- * 根据 task.website 创建对应的 service。
- *
- * 工厂集中在这里，MangaTask 只负责调度，不直接关心每个网站的构造细节。
- */
 async function createTaskService(
   task: taskType,
-  reporter: ReturnType<Task['createChapterReporter']>,
+  reporter: ChapterReporter,
   enqueueRepair: (candidate: taskType) => boolean
 ): Promise<TaskService | null> {
   if (isImageAuditTask(task.website)) {
@@ -666,8 +1042,7 @@ async function createTaskService(
     case 'omegascans':
       return new Omegascans(task, reporter)
     case 'gentleman': {
-      const gentlemanModule = await import('#services/gentleman')
-      const Gentleman = gentlemanModule.default
+      const { default: Gentleman } = await import('#services/gentleman')
       return new Gentleman(task, reporter)
     }
     case 'omegascans-update':
@@ -699,253 +1074,7 @@ async function createTaskService(
   }
 }
 
-export class MangaTask extends Task {
-  private retryCounts = new Map<string, number>()
-  private serviceFactory: TaskServiceFactory
-  scheduler: TaskScheduler
-
-  constructor(tasks: taskType[], serviceFactory?: TaskServiceFactory) {
-    super(tasks)
-    this.serviceFactory = serviceFactory ?? ((task, reporter) =>
-      createTaskService(task, reporter, (candidate) => this.enqueueChapterRepair(candidate)))
-    this.scheduler = new AntiBotScheduler()
-  }
-
-  enqueueSubscriptionDownload(candidate: taskType): boolean {
-    const key = subscriptionKey(candidate)
-    const matches = (task: taskType) => !task.repairOnly && subscriptionKey(task) === key
-    const queued = this.tasks.find(matches)
-    if (queued) {
-      if (candidate.fromCatalogScan) queued.fromCatalogScan = true
-      return false
-    }
-    const active = this.getRunning()
-    if (active && ['running', 'paused'].includes(active.status) && matches(active.task)) {
-      return false
-    }
-    this.add(normalizeSubscriptionTask(candidate))
-    return true
-  }
-
-  removeSubscriptionDownload(subscription: subsribeType) {
-    const key = subscriptionKey(subscription)
-    const task = this.tasks.find((item) => !item.repairOnly && !item.fromCatalogScan && subscriptionKey(item) === key)
-    if (task) this.remove({ taskId: task.taskId })
-  }
-
-  private enqueueChapterRepair(candidate: taskType): boolean {
-    if (this.findChapterRepair(candidate)) return false
-    this.add(candidate)
-    return true
-  }
-
-  private findChapterRepair(candidate: Pick<taskType, 'website' | 'name' | 'langTag'>) {
-    const matches = (task: taskType) => task.repairOnly &&
-      task.website === candidate.website && task.name === candidate.name &&
-      task.langTag === candidate.langTag
-    const active = this.runningTask
-    return this.tasks.find(matches) ??
-      (active && (active.status === 'running' || active.status === 'paused') && matches(active.task)
-        ? active.task
-        : undefined)
-  }
-
-  hasQueuedChapterRepair(candidate: Pick<taskType, 'website' | 'name' | 'langTag'>, chapters: ReadonlySet<string>) {
-    const task = this.findChapterRepair(candidate)
-    return Boolean(task && (!task.repairSelection || task.repairSelection.some(({ name }) => chapters.has(name))))
-  }
-
-  enqueueSelectedChapterRepair(candidate: taskType) {
-    const existing = this.findChapterRepair(candidate)
-    if (existing) {
-      const sameSelection = candidate.repairSelection?.every((chapter) =>
-        existing.repairSelection?.some((other) => other.name === chapter.name && other.backupId === chapter.backupId)
-      )
-      return { taskId: existing.taskId, conflict: !sameSelection, queued: false }
-    }
-    const task = ensureTaskIdentity(candidate)
-    this.add(task)
-    return { taskId: task.taskId, conflict: false, queued: true }
-  }
-
-  async run() {
-    if (this.running) return
-
-    const initialCookieSaves = getCookieSavesForShutdown()
-    this.running = true
-
-    try {
-      while (true) {
-        const task = this.tasks.shift()
-
-        if (!task) {
-          const queueFinished = await this.finishQueue(initialCookieSaves)
-          if (queueFinished) return
-          continue
-        }
-
-        const result = await this.runTask(task)
-        if (result === 'paused' || result === 'aborted') return
-
-        if (!this.scheduler.shouldContinue()) {
-          write_log('[MangaTask] 调度器要求暂停，停止任务循环')
-          return
-        }
-      }
-    } finally {
-      this.running = false
-    }
-  }
-
-  /**
-   * 恢复一个因人工操作而暂停、且已经放回队首的任务。
-   * 启动后立即返回，避免认证接口等待整个下载队列执行完毕。
-   */
-  resume(): boolean {
-    if (this.running || this.runningTask?.status !== 'paused' || this.tasks.length === 0) {
-      return false
-    }
-
-    this.clearCurrentTask()
-    void this.run()
-    return true
-  }
-
-  private async finishQueue(initialCookieSaves: number): Promise<boolean> {
-    write_log('[MangaTask] 所有任务执行完毕')
-    await close_all_browsers()
-
-    // close_all_browsers() 是异步的；期间通过 WebUI/定时器加入的任务会因为
-    // running=true 而不另起执行循环。这里必须复查队列并由当前循环继续处理。
-    if (this.tasks.length > 0) {
-      write_log(`[MangaTask] 浏览器收尾期间新增 ${this.tasks.length} 个任务，继续执行`)
-      return false
-    }
-
-    this.clearCurrentTask()
-    // 只有本批次实际完成过允许触发一次性操作的 Cookie 保存时，才检查关机开关。
-    if (getCookieSavesForShutdown() > initialCookieSaves) this.shutdownSafely()
-    return true
-  }
-
-  private async runTask(task: taskType): Promise<TaskRunResult> {
-    this.startCurrentTask(task, '等待调度')
-
-    let result: TaskRunResult = 'failed'
-    let shouldRunCleanup = true
-
-    try {
-      await this.scheduler.beforeTask(task)
-      this.setProgress({
-        stage: '准备任务服务',
-        message: `${task.website} ${task.name || task.id} 正在准备`,
-      })
-
-      const stage = isImageAuditTask(task.website) ? '检测中'
-        : isChapterRepairDownloadTask(task.website) ? '扫描修复标记' : undefined
-      const reporter = this.createChapterReporter(stage)
-      const taskService = await this.serviceFactory(task, reporter)
-
-      if (!taskService) {
-        const error = new Error(`未知网站: ${task.website}`)
-        write_log(`[MangaTask] ${error.message}`)
-        this.failCurrentTask(error)
-        return result
-      }
-
-      reporter.message(`${task.website} ${task.name || task.id} 正在执行`)
-      await taskService.start()
-
-      result = 'success'
-      this.clearRetryCount(task)
-      this.finishCurrentTask('任务执行完成')
-
-      return result
-    } catch (error) {
-      // ── 错误现场截图（由队列层统一管理）──
-      const debugPage = (error as any)?.debugPage
-      if (debugPage) {
-        const label = (error as any).name === 'TaskPauseError' ? 'mobile-verify' : 'abort'
-        await captureErrorSnapshot(debugPage, label).catch(() => {})
-        await debugPage.close().catch(() => {})
-      }
-
-      if (isTaskPauseError(error)) {
-        result = 'paused'
-        shouldRunCleanup = false
-        if (error.resumeTask === true) {
-          this.tasks.unshift(task)
-        }
-        this.pauseCurrentTask(error)
-        write_log(`[Task] ${task.id} ${task.name} 任务已暂停: ${getErrorMessage(error)}`)
-        return result
-      }
-
-      if (isTaskSkipError(error)) {
-        result = 'failed'
-        this.clearRetryCount(task)
-        this.failCurrentTask(error)
-        write_log(`[Task] 跳过任务: ${getErrorMessage(error)}`)
-        return result
-      }
-
-      if (isTaskAbortError(error)) {
-        result = 'aborted'
-        this.failCurrentTask(error)
-        write_log(`[Task] 检测到异常状态，停止当前任务: ${getErrorMessage(error)}`)
-        return result
-      }
-
-      this.failCurrentTask(error)
-      write_log(`[Task] ${task.id} ${task.name} 任务执行失败: ${getErrorMessage(error)}`)
-      this.requeueFailedTask(task)
-
-      return result
-    } finally {
-      if (shouldRunCleanup) {
-        await this.afterTaskSafely(task, result === 'success')
-      }
-    }
-  }
-
-  private requeueFailedTask(task: taskType) {
-    const retryKey = getTaskIdentity(task)
-    const retryCount = (this.retryCounts.get(retryKey) ?? 0) + 1
-
-    if (retryCount > maxRetryCount) {
-      write_log(`[Task] ${task.id} ${task.name} 任务重试超过${maxRetryCount}次，跳过`)
-      this.retryCounts.delete(retryKey)
-      return
-    }
-
-    this.retryCounts.set(retryKey, retryCount)
-    // 重试任务也按优先级插入
-    if (isToomicsWebsite(task.website ?? '') && taskHasRealMangaId(task)) {
-      this.insertByPriority(task)
-    } else {
-      this.tasks.push(task)
-    }
-  }
-
-  private clearRetryCount(task: taskType) {
-    this.retryCounts.delete(getTaskIdentity(task))
-  }
-
-  private async afterTaskSafely(task: taskType, success: boolean) {
-    await this.scheduler.afterTask(task, success).catch((error) => {
-      write_log(`[MangaTask] 调度器 afterTask 执行失败: ${getErrorMessage(error)}`)
-    })
-  }
-
-  private shutdownSafely() {
-    try {
-      shut_down()
-    } catch (error) {
-      write_log(`[MangaTask] shut_down 执行失败: ${getErrorMessage(error)}`)
-    }
-  }
-}
-
 const mangaTask = new MangaTask([])
+mangaTask.setParallel(get_config()?.parallelTasks === true)
 
 export { mangaTask }

@@ -1,5 +1,5 @@
 import type { HttpContext } from '@adonisjs/core/http'
-import { mangaTask } from '#api/task'
+import { isTaskQueueKey, mangaTask } from '#api/task'
 import { subscribe_read } from '#api/subsribe'
 import type { subsribeType } from '#type/index.js'
 import { write_log } from '#utils/index'
@@ -64,32 +64,23 @@ export default class TasksController {
     }
 
     get() {
-        const running = mangaTask.getRunning()
-        return {
-            manga: mangaTask.get(),
-            bilibili: [],
-            toomics: [],
-            omegascans: [],
-            running: {
-                manga: running,
-                bilibili: null,
-                toomics: null,
-                omegascans: null,
-            },
-        }
+        return mangaTask.snapshot()
     }
 
     reorder({ request }: HttpContext) {
-        const { tasks } = request.all()
+        const { queue, tasks } = request.all()
 
-        if (!Array.isArray(tasks)) {
+        if (!Array.isArray(tasks) || (queue !== undefined && !isTaskQueueKey(queue))) {
             return {
                 code: 400,
                 message: '任务排序参数无效',
             }
         }
 
-        const nextTasks = mangaTask.reorder(tasks)
+        if ((queue ?? 'manga') === 'manga' ? mangaTask.mode !== 'serial' : mangaTask.mode === 'serial') {
+            return { code: 409, message: '队列模式已切换，请刷新后重新排序' }
+        }
+        const nextTasks = mangaTask.reorder(tasks, mangaTask.mode === 'serial' ? undefined : queue)
 
         return {
             code: 200,
@@ -105,9 +96,8 @@ export default class TasksController {
             : isChapterRepairDownloadTask(type) ? chapterRepairDownloadTasks[type] : undefined
         if (utilityTask) {
             const { name } = utilityTask
-            const running = mangaTask.getRunning()
             const alreadyQueued = mangaTask.get().some((task) => task.website === type) ||
-                ((running?.status === 'running' || running?.status === 'paused') && running.task.website === type)
+                mangaTask.hasActiveTask((task) => task.website === type)
             if (alreadyQueued) return { code: 200, message: `${name}已在队列中`, count: 0 }
 
             mangaTask.add({ website: type, id: 0, name, manual: true })
@@ -175,8 +165,12 @@ export default class TasksController {
         }
     }
 
-    clear() {
-        mangaTask.clear()
+    clear({ request }: HttpContext) {
+        const queue = request.input('queue')
+        if (queue !== undefined && !isTaskQueueKey(queue)) {
+            return { code: 400, message: '无效的任务队列' }
+        }
+        mangaTask.clear(queue)
 
         return {
             code: 200,

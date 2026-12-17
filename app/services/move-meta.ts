@@ -1,6 +1,6 @@
 import fs from 'fs'
 import path from 'path'
-import { end_app, copy_folder } from '#utils/index'
+import { copy_folder } from '#utils/index'
 
 class ToZip {
   mangaFloder: string = ''
@@ -70,7 +70,6 @@ class ToZip {
         // 压缩漫画文件夹
         await this.zipAndRemoveFolders(filePath, `${this.outFloder}\\${fileName}`)
         console.log('压缩完成', fileName)
-        end_app()
       }
     }
     console.log('全部处理完成')

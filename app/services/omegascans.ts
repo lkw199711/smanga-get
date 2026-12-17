@@ -1,5 +1,4 @@
 import {
-  end_app,
   read_json,
   write_log,
   delay,
@@ -95,7 +94,6 @@ export default class OmegaScans {
     const repairOnly = this.params.repairOnly === true
     const readyRepairs = repairOnly ? selectedChapterRepairs(this.mangaFolder, this.params.repairSelection) : new Set<string>()
     if (repairOnly ? readyRepairs.size === 0 : !(await this.check_update())) return
-    end_app() // 结束应用
 
     await omegascansBrowser.ensureBrowser()
     this.page = await omegascansBrowser.new_page()
@@ -182,7 +180,6 @@ export default class OmegaScans {
 
     let downloadedCount = 0
     for (const { chapter, repairName } of pendingChapters) {
-      end_app() // 结束应用
       this.onProgress?.message(`正在下载章节: ${chapter.name}`)
       let downloaded: boolean
       try {
@@ -203,7 +200,7 @@ export default class OmegaScans {
       downloadedCount++
       // 逐章入库：记录本次实际下载的章节
       if (mangaResultId > 0) {
-        recordChapterDownload(
+        await recordChapterDownload(
           mangaResultId,
           {
             name: chapter.name,
@@ -233,7 +230,6 @@ export default class OmegaScans {
       subscribe_archive({ website: this.params.website, id: this.params.id })
     }
 
-    end_app()
   }
 
   private limitChaptersToDownload(chapters: any[]) {

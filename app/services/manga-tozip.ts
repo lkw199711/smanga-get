@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import fs from 'fs';
 import path from 'path';
 import { createRequire } from 'module'
-import { s_delete, copy_folder, read_json, end_app, get_config } from "#utils/index";
+import { s_delete, copy_folder, read_json, get_config } from "#utils/index";
 const require = createRequire(import.meta.url)
 const archiver = require('archiver');
 
@@ -47,7 +47,6 @@ class ToZip {
         }
         // 压缩漫画文件夹
         await zipAndRemoveFolders(filePath, `${this.outFloder}\\${fileName}`)
-        end_app()
       }
     }
     console.log('全部处理完成')

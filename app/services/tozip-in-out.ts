@@ -3,7 +3,7 @@ import { spawn } from "node:child_process";
 import fs from 'fs';
 import path from 'path';
 import { createRequire } from 'module'
-import { s_delete, copy_folder, read_json, end_app } from "#utils/index";
+import { s_delete, copy_folder, read_json } from "#utils/index";
 const require = createRequire(import.meta.url)
 const archiver = require('archiver');
 
@@ -54,7 +54,6 @@ class ToZip {
                 copy_folder(`${filePath}-smanga-info`, `${this.outFloder}\\${fileName}\\.smanga`);
                 // await zip_jpg(filePath, `${this.outFloder}\\${fileName}-covers.zip`);
                 await zipAndRemoveFolders(filePath, `${this.outFloder}\\${fileName}`);
-                end_app()
             }
 
         }

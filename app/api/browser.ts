@@ -1,6 +1,7 @@
 import puppeteer from 'rebrowser-puppeteer'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import fs from 'node:fs'
-import { end_app, get_config, get_config_path, write_log } from '#utils/index'
+import { get_config, get_config_path, write_log } from '#utils/index'
 import crypto from 'node:crypto'
 import path from 'node:path'
 
@@ -34,10 +35,24 @@ const cookieFallbacks: Record<string, CookieFallback> = {
   'toomics-en': { domain: '.toomics.com', env: 'TOOMICS_COOKIE' },
 }
 
-let cookieSavesForShutdown = 0
+const taskCookieSave = new AsyncLocalStorage<() => void>()
 
-export function getCookieSavesForShutdown(): number {
-  return cookieSavesForShutdown
+// Cookie 保存只通知当前任务所属的调度器。
+export function trackTaskCookieSave<T>(onSave: () => void, run: () => T): T {
+  return taskCookieSave.run(onSave, run)
+}
+
+export function recordTaskCookieSave() {
+  taskCookieSave.getStore()?.()
+}
+
+export async function closeChromium(browser: puppeteer.Browser) {
+  try {
+    await browser.close()
+  } catch (error) {
+    browser.process?.()?.kill()
+    throw error
+  }
 }
 
 // 这些广告/追踪域名经常让页面保持忙碌，导致 networkidle 等待不稳定。
@@ -187,11 +202,9 @@ class UseBrowser {
     this.config = get_config() || {}
     this.websiteConfig = this.config[this.website] || {}
 
-    if (this.nouser) {
-      this.cookieFile = this.websiteConfig.cookieFileNoUser || 'data/cookies.json'
-    } else {
-      this.cookieFile = this.websiteConfig.cookieFile || 'data/cookies.json'
-    }
+    const fallback = `data/cookies/${this.website}${this.nouser ? '-anonymous' : ''}-cookies.json`
+    this.cookieFile = (this.nouser ? this.websiteConfig.cookieFileNoUser : this.websiteConfig.cookieFile)
+      || (this.website === 'toomics' && !this.nouser ? 'data/cookies.json' : fallback)
   }
 
   // 浏览器级代理在启动时配置；每个页面的代理认证由 setProxyAuth 处理。
@@ -278,7 +291,7 @@ class UseBrowser {
     this.clear_buffs()
 
     if (!browser) return
-    await browser.close()
+    await closeChromium(browser)
   }
 
   // 从磁盘加载 cookie；只有 cookieFallbacks 中列出的站点才会回退到环境变量。
@@ -299,7 +312,7 @@ class UseBrowser {
   }
 
   // 持久化当前浏览器 cookie，便于后续运行复用登录态。
-  async save_cookie(runEndApp = true) {
+  async save_cookie(countForCompletion = true) {
     if (!this.browser) return
 
     const cookies = await this.browser.cookies().catch(() => null)
@@ -313,10 +326,7 @@ class UseBrowser {
     fs.writeFileSync(this.cookieFile, JSON.stringify(cookies, null, 2), 'utf-8')
     console.log('cookie updated', new Date().toLocaleString())
 
-    if (runEndApp) {
-      cookieSavesForShutdown++
-      end_app()
-    }
+    if (countForCompletion) recordTaskCookieSave()
   }
 
   // 打开可见浏览器窗口，用于手动登录或验证流程。

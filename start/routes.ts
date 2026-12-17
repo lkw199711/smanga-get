@@ -57,5 +57,6 @@ router.delete('/config/toomics-cookie', [ConfigController, 'clearToomicsCookie']
 router.get('/config/priority', [ConfigController, 'getPriority'])
 router.put('/config/priority', [ConfigController, 'updatePriority'])
 
+router.get('/auth/manual', [ManualAuthController, 'get'])
 router.post('/auth/manual/start', [ManualAuthController, 'start'])
 router.post('/auth/manual/finish', [ManualAuthController, 'finish'])

@@ -35,6 +35,7 @@ export function create_config() {
 
   set_config({
     "headless": true,
+    "parallelTasks": false,
     "cron": {
       "enable": false,
       "interval": "0 0 11,23 * * *"

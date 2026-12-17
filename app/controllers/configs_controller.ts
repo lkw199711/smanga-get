@@ -2,6 +2,7 @@ import type { HttpContext } from '@adonisjs/core/http'
 import { dataRoot, get_config, replace_config, patch_config, get_config_path } from '#utils/index'
 import { create_scan_cron } from '../../start/init.js'
 import db from '@adonisjs/lucid/services/db'
+import { mangaTask } from '#api/task'
 import { encodeMangaFileToken } from '#services/manga_index'
 import fs from 'fs'
 import path from 'path'
@@ -67,6 +68,7 @@ export default class ConfigsController {
       }
 
       replace_config(config)
+      mangaTask.setParallel(config.parallelTasks === true)
 
       // 处理 cron 热更新
       this.handleCronUpdate(config)
@@ -98,6 +100,7 @@ export default class ConfigsController {
       }
 
       patch_config(partial)
+      if ('parallelTasks' in partial) mangaTask.setParallel(partial.parallelTasks === true)
 
       // 如果更新涉及 cron 字段，则重新调度
       if (partial.cron) {
