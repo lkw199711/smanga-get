@@ -47,7 +47,7 @@ test('the Toomics queue task uses configured paths and writes the separate audit
     await queue.run()
     assert.isTrue(fs.existsSync(archive))
     assert.isTrue(hasChapterRepair(path.join(root, 'Download', 'Book', 'Chapter 1')))
-    const log = readImageAuditLog()
+    const log = await readImageAuditLog()
     const chapterLines = log.split('\n').filter((line) => line.includes(archive))
     assert.lengthOf(chapterLines, 1)
     assert.include(chapterLines[0], `[toomics][mark] ${archive} | 缺图`)
@@ -55,7 +55,7 @@ test('the Toomics queue task uses configured paths and writes the separate audit
     assert.include(log, '[toomics][start] 开始离线缺图检测')
     assert.include(log, '[toomics][end] 已检查')
     assert.isTrue(log.endsWith('\n\n'))
-    assert.include(listImageAuditLogDates(), new Date().toISOString().slice(0, 10))
+    assert.include(await listImageAuditLogDates(), new Date().toISOString().slice(0, 10))
   } finally {
     replace_config(config)
     fs.rmSync(root, { recursive: true, force: true })

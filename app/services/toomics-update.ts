@@ -13,6 +13,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { toomicsBrowser } from '#api/browser'
 import { write_log, get_config, delay, dataRoot } from '#utils/index'
+import { pathExists } from '#utils/async-file'
 import { publishToomicsScan } from '#services/toomics-catalog-scan'
 import type { Page } from 'rebrowser-puppeteer'
 
@@ -74,17 +75,17 @@ export default class ToomicsDayUpdate {
     const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
     const snapshotFile = path.join(snapshotDir, `${today}-${this.langTag}.json`)
 
-    if (fs.existsSync(snapshotFile)) {
+    if (await pathExists(snapshotFile)) {
       try {
-        const snapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf-8'))
+        const snapshot = JSON.parse(await fs.promises.readFile(snapshotFile, 'utf-8'))
         const mangas = snapshot.mangas || []
         // 空快照（manga_count=0）必定是上次扫描失败产生的无效数据，丢弃并重新扫描
         if (mangas.length === 0) {
-          fs.unlinkSync(snapshotFile)
+          await fs.promises.unlink(snapshotFile)
           write_log('[toomics update] 当日快照为空（上次扫描失败），删除并重新扫描')
         } else {
           mangas.sort(() => Math.random() - 0.5)
-          publishToomicsScan(mangas, this.langTag, fs.statSync(snapshotFile).mtime.toISOString(), get_config('toomics')?.coverCache)
+          await publishToomicsScan(mangas, this.langTag, (await fs.promises.stat(snapshotFile)).mtime.toISOString(), get_config('toomics')?.coverCache)
           write_log(`[toomics update] 使用当日快照，${mangas.length} 部漫画（跳过浏览器扫描）`)
           return
         }
@@ -132,7 +133,7 @@ export default class ToomicsDayUpdate {
       }
 
       // Step 5: 写入快照（直接写目标文件，避免 Docker 9p 跨文件系统 temp→rename 不可见问题）
-      fs.mkdirSync(snapshotDir, { recursive: true })
+      await fs.promises.mkdir(snapshotDir, { recursive: true })
       const snapshotData = {
         scan_date: today,
         lang_tag: this.langTag,
@@ -140,11 +141,11 @@ export default class ToomicsDayUpdate {
         manga_count: mangas.length,
         mangas,
       }
-      fs.writeFileSync(snapshotFile, JSON.stringify(snapshotData, null, 2), 'utf-8')
+      await fs.promises.writeFile(snapshotFile, JSON.stringify(snapshotData, null, 2), 'utf-8')
 
       // Step 6: 随机打乱顺序后加入下载队列（入队前比对本地章节数）
       mangas.sort(() => Math.random() - 0.5)
-      publishToomicsScan(mangas, this.langTag, fs.statSync(snapshotFile).mtime.toISOString(), get_config('toomics')?.coverCache)
+      await publishToomicsScan(mangas, this.langTag, (await fs.promises.stat(snapshotFile)).mtime.toISOString(), get_config('toomics')?.coverCache)
 
       write_log(`[toomics update] 扫描完成，${mangas.length} 部漫画，快照已保存`)
     } finally {

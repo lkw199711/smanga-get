@@ -1,10 +1,10 @@
 import type { HttpContext } from '@adonisjs/core/http'
-import { dataRoot, get_config, replace_config, patch_config, get_config_path } from '#utils/index'
+import { dataRoot, get_config, save_config, get_config_path } from '#utils/index'
+import { writeCookieFile } from '#utils/cookie-file'
 import { create_scan_cron } from '../../start/init.js'
 import db from '@adonisjs/lucid/services/db'
 import { mangaTask } from '#api/task'
 import { encodeMangaFileToken } from '#services/manga_index'
-import fs from 'fs'
 import path from 'path'
 
 function normalizeRelativePath(filePath: string) {
@@ -67,7 +67,7 @@ export default class ConfigsController {
         })
       }
 
-      replace_config(config)
+      await save_config(config, 'replace')
       mangaTask.setParallel(config.parallelTasks === true)
 
       // 处理 cron 热更新
@@ -99,12 +99,11 @@ export default class ConfigsController {
         })
       }
 
-      patch_config(partial)
+      const config = await save_config(partial, 'patch')
       if ('parallelTasks' in partial) mangaTask.setParallel(partial.parallelTasks === true)
 
       // 如果更新涉及 cron 字段，则重新调度
       if (partial.cron) {
-        const config = get_config()
         this.handleCronUpdate(config)
       }
 
@@ -123,7 +122,7 @@ export default class ConfigsController {
   /**
    * DELETE /config/toomics-cookie - 清空玩漫 cookie 文件
    */
-  clearToomicsCookie({ response }: HttpContext) {
+  async clearToomicsCookie({ response }: HttpContext) {
     try {
       const config = get_config()
       const toomicsCookieFiles = ['toomics', 'toomics-sc', 'toomics-tc']
@@ -137,14 +136,8 @@ export default class ConfigsController {
         'data/cookies/toomics-cookies.json',
       ]))
 
-      const clearedFiles = cookieFiles.flatMap((cookieFile) => {
-        return resolveCookiePaths(cookieFile).map((fullPath) => {
-          fs.mkdirSync(path.dirname(fullPath), { recursive: true })
-          fs.writeFileSync(fullPath, '[]', 'utf-8')
-
-          return fullPath
-        })
-      })
+      const clearedFiles = [...new Set(cookieFiles.flatMap(resolveCookiePaths))]
+      await Promise.all(clearedFiles.map((file) => writeCookieFile(file, [])))
 
       return {
         code: 200,
@@ -242,13 +235,13 @@ export default class ConfigsController {
       ))
 
       // 写入配置
-      patch_config({
+      await save_config({
         toomics: {
           priority: {
             highPriorityIds: cleaned,
           },
         },
-      })
+      }, 'patch')
 
       return {
         code: 200,

@@ -7,14 +7,16 @@ import fs from 'fs'
 import path from 'node:path'
 import OmegaScansUpdate from '#services/omegascans-update'
 import ToZip from '#services/tozip';
-import { subscribe_read } from '#api/subsribe';
+import { storage } from '#services/storage-client'
+import { pathExists, queueFileOperation, writeFileAtomically } from '#utils/async-file'
+import { writeCookieFile } from '#utils/cookie-file'
 import { mangaTask, refreshHighPriorityCache, refreshMediumPriorityCache } from '#api/task';
 import { subsribeType } from '#type/index.js'
-import { get_config, make_can_be_floder, set_config, dataRoot, write_json, write_log } from '#utils/index';
+import { get_config, make_can_be_floder, save_config, dataRoot, write_log } from '#utils/index';
 import MangaResult from '#models/manga_result'
 import ToomicsAll from '#services/toomics-all'
 import ToomicsDayUpdate from '#services/toomics-update'
-import { hasToomicsChapterUpdate, resolveToomicsSite } from '#services/toomics/local-chapters'
+import { resolveToomicsSite } from '#services/toomics/local-chapters'
 import { normalizeSubscriptionTask } from '#utils/source-manga-identity'
 let subsribeCron: any = { stop: () => { } }
 let toomicsScAllCoversCron: any = { stop: () => { } }
@@ -26,14 +28,12 @@ const crons = [subsribeCron, toomicsScAllCoversCron, toomicsTcAllCoversCron, too
 
 const dataPath = path.join(dataRoot, 'data')
 
-export function create_config() {
-  if (!fs.existsSync(dataPath)) {
-    fs.mkdirSync(dataPath, { recursive: true })
-  }
+export async function create_config() {
+  await fs.promises.mkdir(dataPath, { recursive: true })
 
   if (get_config()) return;
 
-  set_config({
+  await save_config({
     "headless": true,
     "parallelTasks": false,
     "cron": {
@@ -80,7 +80,7 @@ export function create_scan_cron() {
 
     // 清空cookie记录
     if (config.clearCookies) {
-      write_json('data/toomics-cookie.json', [])
+      await writeCookieFile('data/toomics-cookie.json', [])
     }
 
     // 订阅简体漫画
@@ -104,7 +104,7 @@ export function create_scan_cron() {
       "name": ''
     })
 
-    const subsribe = subscribe_read()
+    const subsribe = await storage('subscribe_read')
     for (let i = 0; i < subsribe.length; i++) {
       const item = normalizeSubscriptionTask(subsribe[i])
       const shouldSkip = await shouldSkipSubscription(item)
@@ -113,7 +113,7 @@ export function create_scan_cron() {
       // 对 toomics 订阅，入队前比对本地章节数与线上章节数，无更新则不入队
       if (item.website === 'toomics' && typeof item.chapterCount === 'number' && item.chapterCount > 0) {
         const folderName = make_can_be_floder(item.name)
-        if (!hasChapterUpdate(folderName, item.chapterCount, item.website, item.url, item.langTag)) {
+        if (!(await hasChapterUpdate(folderName, item.chapterCount, item.website, item.url, item.langTag))) {
           write_log(`[订阅分配] ${item.name} 无新章节 (本地已齐)，跳过入队`)
           continue
         }
@@ -140,7 +140,7 @@ export function create_scan_cron() {
  *   本地章节目录数 + 仅存在于压缩目录的 zip 数 + 0.9 容差 < 线上章节数 → 有更新
  * 0.9 容差用于应对请假条、临时公告等非整数章节（如 60.5）
  */
-function hasChapterUpdate(mangaName: string, chapterCount: number, website: string, url?: string, language?: string): boolean {
+async function hasChapterUpdate(mangaName: string, chapterCount: number, website: string, url?: string, language?: string): Promise<boolean> {
   // 修复模式：强制所有任务入队，用于补全损坏的 meta.json
   // if (process.env.FORCE_CHAPTER_UPDATE === '1') return true
   // 从 URL 推断语言标签，匹配实际下载目录（与 Toomics 构造器一致）
@@ -154,7 +154,7 @@ function hasChapterUpdate(mangaName: string, chapterCount: number, website: stri
   const mangaFolder = path.join(downloadPath, mangaName)
   const compressFolder = path.join(compressPath, mangaName)
 
-  return hasToomicsChapterUpdate(mangaFolder, compressFolder, chapterCount)
+  return storage('hasToomicsChapterUpdate', mangaFolder, compressFolder, chapterCount)
 }
 
 export async function task_allocation() {
@@ -162,7 +162,7 @@ export async function task_allocation() {
   refreshHighPriorityCache()
   await refreshMediumPriorityCache()
 
-  const subsribe = subscribe_read()
+  const subsribe = await storage('subscribe_read')
   for (let i = 0; i < subsribe.length; i++) {
     const item = normalizeSubscriptionTask(subsribe[i])
     const shouldSkip = await shouldSkipSubscription(item)
@@ -171,7 +171,7 @@ export async function task_allocation() {
     // 对 toomics 订阅，入队前比对本地章节数与线上章节数，无更新则不入队
     if (item.website === 'toomics' && typeof item.chapterCount === 'number' && item.chapterCount > 0) {
       const folderName = make_can_be_floder(item.name)
-      if (!hasChapterUpdate(folderName, item.chapterCount, item.website, item.url, item.langTag)) {
+      if (!(await hasChapterUpdate(folderName, item.chapterCount, item.website, item.url, item.langTag))) {
         write_log(`[订阅分配] ${item.name} 无新章节 (本地已齐)，跳过入队`)
         continue
       }
@@ -200,14 +200,14 @@ export { hasChapterUpdate }
  */
 export async function repair_meta_queue() {
   const listFile = path.join(dataRoot || '', 'data', 'repair-manga-list.json')
-  if (!fs.existsSync(listFile)) {
+  if (!(await pathExists(listFile))) {
     write_log('[修复] repair-manga-list.json 不存在，跳过')
     return
   }
 
   let repairList: { website: string; id: string; name?: string }[]
   try {
-    repairList = JSON.parse(fs.readFileSync(listFile, 'utf-8'))
+    repairList = JSON.parse(await fs.promises.readFile(listFile, 'utf-8'))
   } catch {
     write_log('[修复] repair-manga-list.json 解析失败')
     return
@@ -246,8 +246,12 @@ export async function repair_meta_queue() {
  *
  * @returns 写入的漫画数量
  */
-export async function scan_broken_meta(): Promise<number> {
+export function scan_broken_meta(): Promise<number> {
   const listFile = path.join(dataRoot || '', 'data', 'repair-manga-list.json')
+  return queueFileOperation(listFile, () => scanBrokenMeta(listFile))
+}
+
+async function scanBrokenMeta(listFile: string): Promise<number> {
   const LIMIT = 58
 
   // 收集所有 toomics 下载路径
@@ -259,20 +263,18 @@ export async function scan_broken_meta(): Promise<number> {
 
   for (const key of configKeys) {
     const downloadPath = config?.[key]?.downloadPath as string | undefined
-    if (!downloadPath || !fs.existsSync(downloadPath)) continue
+    if (!downloadPath || !(await pathExists(downloadPath))) continue
 
-    const dirs = fs.readdirSync(downloadPath, { withFileTypes: true })
+    const dirs = await fs.promises.readdir(downloadPath, { withFileTypes: true })
     for (const dir of dirs) {
       if (!dir.isDirectory() || dir.name.startsWith('.')) continue
 
       const mangaPath = path.join(downloadPath, dir.name)
       const metaFile = path.join(mangaPath, '.smanga', 'meta.json')
-      if (!fs.existsSync(metaFile)) continue
-
       // 从 meta.json 的首个章节 URL 中提取 mangaId（/toon/数字）
       let mangaId = ''
       try {
-        const meta = JSON.parse(fs.readFileSync(metaFile, 'utf-8'))
+        const meta = JSON.parse(await fs.promises.readFile(metaFile, 'utf-8'))
         const chapters = Array.isArray(meta.chapters) ? meta.chapters : []
         for (const ch of chapters) {
           const match = ch.url?.match(/\/toon\/(\d+)/)
@@ -284,17 +286,17 @@ export async function scan_broken_meta(): Promise<number> {
       // 取漫画目录下所有子目录/文件的最大 mtime（反映最近一次章节下载）
       let mtime = 0
       try {
-        const items = fs.readdirSync(mangaPath, { withFileTypes: true })
+        const items = await fs.promises.readdir(mangaPath, { withFileTypes: true })
         for (const item of items) {
           if (item.name.startsWith('.')) continue
           try {
-            const st = fs.statSync(path.join(mangaPath, item.name))
+            const st = await fs.promises.stat(path.join(mangaPath, item.name))
             if (st.mtimeMs > mtime) mtime = st.mtimeMs
           } catch { /* 跳过无法访问的 */ }
         }
       } catch { /* 跳过无法读取的目录 */ }
       if (mtime === 0) {
-        try { mtime = fs.statSync(mangaPath).mtimeMs } catch {}
+        try { mtime = (await fs.promises.stat(mangaPath)).mtimeMs } catch {}
       }
 
       entries.push({ website: 'toomics', id: mangaId, name: dir.name, mtime })
@@ -307,7 +309,7 @@ export async function scan_broken_meta(): Promise<number> {
 
   // 写入供人工确认的列表
   const list = top.map((e) => ({ website: e.website, id: e.id, name: e.name }))
-  fs.writeFileSync(listFile, JSON.stringify(list, null, 2), 'utf-8')
+  await writeFileAtomically(listFile, JSON.stringify(list, null, 2))
 
   // 输出报告
   write_log(`[扫描] 共扫描 ${entries.length} 部漫画，取最近更新的 ${top.length} 部:`)
@@ -351,17 +353,18 @@ async function shouldSkipSubscription(item: subsribeType): Promise<boolean> {
  *
  * @returns { deleted: 删除的目录数, added: 新增入修复列表的漫画数 }
  */
-export async function clean_legacy_meta_dirs(): Promise<{ deleted: number; added: number }> {
+export function clean_legacy_meta_dirs(): Promise<{ deleted: number; added: number }> {
   const listFile = path.join(dataRoot || '', 'data', 'repair-manga-list.json')
+  return queueFileOperation(listFile, () => cleanLegacyMetaDirs(listFile))
+}
 
+async function cleanLegacyMetaDirs(listFile: string): Promise<{ deleted: number; added: number }> {
   const configKeys = ['toomics', 'toomics-tc', 'toomics-sc', 'toomics-en']
   const config = get_config()
 
   // 加载已有的修复列表，避免重复添加
   let repairList: { website: string; id: string; name?: string }[] = []
-  if (fs.existsSync(listFile)) {
-    try { repairList = JSON.parse(fs.readFileSync(listFile, 'utf-8')) } catch {}
-  }
+  try { repairList = JSON.parse(await fs.promises.readFile(listFile, 'utf-8')) } catch {}
   const existing = new Set(repairList.map((e) => `${e.website}:${e.id}`))
 
   let deleted = 0
@@ -376,9 +379,9 @@ export async function clean_legacy_meta_dirs(): Promise<{ deleted: number; added
     if (cp && cp !== dp) paths.push(cp)
 
     for (const scanPath of paths) {
-      if (!fs.existsSync(scanPath)) continue
+      if (!(await pathExists(scanPath))) continue
 
-      const dirs = fs.readdirSync(scanPath, { withFileTypes: true })
+      const dirs = await fs.promises.readdir(scanPath, { withFileTypes: true })
       for (const dir of dirs) {
         if (!dir.isDirectory() || dir.name.startsWith('.')) continue
         if (processed.has(dir.name)) continue
@@ -388,14 +391,14 @@ export async function clean_legacy_meta_dirs(): Promise<{ deleted: number; added
         const legacyMetaDir = `${mangaPath}-smanga-info`
 
         // 必须同时存在 .smanga/meta.json 和旧格式目录才处理
-        if (!fs.existsSync(newMetaFile) || !fs.existsSync(legacyMetaDir)) continue
+        if (!(await pathExists(newMetaFile)) || !(await pathExists(legacyMetaDir))) continue
 
         processed.add(dir.name)
 
         // 从 .smanga/meta.json 提取 mangaId
         let mangaId = ''
         try {
-          const meta = JSON.parse(fs.readFileSync(newMetaFile, 'utf-8'))
+          const meta = JSON.parse(await fs.promises.readFile(newMetaFile, 'utf-8'))
           const chapters = Array.isArray(meta.chapters) ? meta.chapters : []
           for (const ch of chapters) {
             const match = ch.url?.match(/\/toon\/(\d+)/)
@@ -406,7 +409,7 @@ export async function clean_legacy_meta_dirs(): Promise<{ deleted: number; added
 
         // 删除旧目录
         try {
-          fs.rmSync(legacyMetaDir, { recursive: true, force: true })
+          await fs.promises.rm(legacyMetaDir, { recursive: true, force: true })
           write_log(`[清理] 删除旧元数据目录: ${legacyMetaDir}`)
           deleted++
         } catch (e) {
@@ -426,7 +429,7 @@ export async function clean_legacy_meta_dirs(): Promise<{ deleted: number; added
     }
   }
 
-  fs.writeFileSync(listFile, JSON.stringify(repairList, null, 2), 'utf-8')
+  await writeFileAtomically(listFile, JSON.stringify(repairList, null, 2))
   write_log(`[清理] 共删除 ${deleted} 个旧目录，新增 ${added} 条修复记录`)
 
   return { deleted, added }

@@ -1,9 +1,9 @@
 import {
-  read_json,
+  readJson,
   write_log,
   delay,
-  copy_folder,
-  get_failed_chapters,
+  copyFolder,
+  readFailedChapters,
   chapterDownloadSuffix,
   TaskSkipError,
 } from '#utils/index'
@@ -11,34 +11,24 @@ import { betweenChapterDelay } from '#utils/human'
 import {
   ChapterSourceError,
   ChapterUnavailableError,
-  blockChapterRepair,
   findChapterRepairName,
-  hasChapterRepair,
   isUnavailableChapterStatus,
-  pendingChapterRepairs,
-  selectedChapterRepairs,
-  stopAfterChapterFailure,
 } from '#utils/chapter-repair'
 import {
   preserveChapterImageCounts,
-  writeChapterImageCount,
-  writeMangaMetadata,
+  saveMangaMetadata,
 } from '#utils/chapter-meta'
 import { zip_directory } from '#utils/zip'
 import { publishChapterWithArchives } from './chapter-archive-repair.js'
 import { minimumPageSize } from './chapter-page-audit.js'
 import { get_config, make_can_be_floder } from '#utils/index'
 import fs from 'node:fs'
-import { subscribe_archive } from '#api/subsribe'
-import { getCatalogManga } from '#services/source-manga-catalog'
+import { chapterStorage, storage, stopAfterChapterFailureAsync } from '#services/storage-client'
+import type { ChapterImageCountUpdate } from '#services/storage-operations'
 import { tryIndexMangaMetaFile, recordChapterDownload } from '#api/manga'
 import { omegascansBrowser } from '#api/browser'
+import { ignoreMissingFile, pathExists, writeFileAtomically } from '#utils/async-file'
 import path from 'node:path'
-import {
-  countHandledOmegaChapters,
-  getLocalChapterNames,
-  localChapterExists,
-} from '#services/omegascans_local'
 
 export default class OmegaScans {
   id: number = 0
@@ -89,10 +79,10 @@ export default class OmegaScans {
   }
 
   async start() {
-    const repairs = pendingChapterRepairs(this.mangaFolder)
+    const repairs = await storage('pendingChapterRepairs', this.mangaFolder)
     const hasRepairs = repairs.size > 0
     const repairOnly = this.params.repairOnly === true
-    const readyRepairs = repairOnly ? selectedChapterRepairs(this.mangaFolder, this.params.repairSelection) : new Set<string>()
+    const readyRepairs = repairOnly ? await storage('selectedChapterRepairs', this.mangaFolder, this.params.repairSelection) : new Set<string>()
     if (repairOnly ? readyRepairs.size === 0 : !(await this.check_update())) return
 
     await omegascansBrowser.ensureBrowser()
@@ -104,7 +94,7 @@ export default class OmegaScans {
     } catch (error) {
       if (!(error instanceof ChapterUnavailableError)) throw error
       for (const repairName of readyRepairs) {
-        blockChapterRepair(path.join(this.mangaFolder, repairName), error.message)
+        await storage('blockChapterRepair', path.join(this.mangaFolder, repairName), error.message)
       }
       throw new TaskSkipError(error.message)
     }
@@ -128,19 +118,19 @@ export default class OmegaScans {
       const repairPath = path.join(this.mangaFolder, repairName)
       if (candidates.length !== 1) {
         const reason = candidates.length ? '线上话名有歧义' : '线上章节列表未找到'
-        blockChapterRepair(repairPath, reason)
+        await storage('blockChapterRepair', repairPath, reason)
         continue
       }
       const [chapter] = candidates
       if (chapter.price <= 0) repairChapters.push({ chapter, repairName })
-      else blockChapterRepair(repairPath, '当前不可免费下载', this.getChapterUrl(chapter))
+      else await storage('blockChapterRepair', repairPath, '当前不可免费下载', this.getChapterUrl(chapter))
     }
     const chaptersToDownload = this.limitChaptersToDownload(this.meta.chapters)
     const validChapters = chaptersToDownload.filter((c: any) => c.price <= 0)
     // 进入下载循环前过滤本地已存在的章节，避免对已下载章节执行任何后置步骤
     const localChapterNames = repairOnly
       ? new Set<string>()
-      : getLocalChapterNames(this.mangaFolder, this.mangaCompressPath)
+      : await storage('getLocalChapterNames', this.mangaFolder, this.mangaCompressPath)
     const newChapters = repairOnly
       ? []
       : validChapters.filter(
@@ -161,7 +151,7 @@ export default class OmegaScans {
     )
     this.onProgress?.setTotal(pendingChapters.length)
     if (pendingChapters.length === 0) {
-      if (canArchiveSubscription) subscribe_archive({ website: this.params.website, id: this.params.id })
+      if (canArchiveSubscription) await storage('subscribe_archive', { website: this.params.website, id: this.params.id })
       return
     }
 
@@ -181,16 +171,16 @@ export default class OmegaScans {
     let downloadedCount = 0
     for (const { chapter, repairName } of pendingChapters) {
       this.onProgress?.message(`正在下载章节: ${chapter.name}`)
-      let downloaded: boolean
+      let downloaded = false
       try {
         downloaded = await this.download_chapter(
           chapter,
-          (count) => writeChapterImageCount(metaFile, chapter, 'id', count),
+          { metaFile, chapter, key: 'id' },
           repairName
         )
       } catch (error) {
         const chapterName = repairName ?? make_can_be_floder(chapter.name)
-        stopAfterChapterFailure(path.join(this.mangaFolder, chapterName), this.getChapterUrl(chapter), error, 'omegascans')
+        await stopAfterChapterFailureAsync(path.join(this.mangaFolder, chapterName), this.getChapterUrl(chapter), error, 'omegascans')
       }
       // 已下载章节被跳过时，不入库、不清缓存、不执行章节间延时，直接进入下一话
       if (!downloaded) {
@@ -227,7 +217,7 @@ export default class OmegaScans {
     }
 
     if (canArchiveSubscription && downloadedCount === newChapters.length) {
-      subscribe_archive({ website: this.params.website, id: this.params.id })
+      await storage('subscribe_archive', { website: this.params.website, id: this.params.id })
     }
 
   }
@@ -247,9 +237,9 @@ export default class OmegaScans {
   /**
    * @description 检查章节是否已存在于本地（章节目录非空或存在压缩包）
    */
-  private chapter_exists(chapterPath: string): boolean {
-    if (hasChapterRepair(chapterPath)) return false
-    return localChapterExists(this.mangaFolder, this.mangaCompressPath, path.basename(chapterPath))
+  private async chapter_exists(chapterPath: string): Promise<boolean> {
+    if (await storage('hasChapterRepair', chapterPath)) return false
+    return storage('localChapterExists', this.mangaFolder, this.mangaCompressPath, path.basename(chapterPath))
   }
 
   /**
@@ -257,7 +247,7 @@ export default class OmegaScans {
    * @returns 是否有更新
    */
   async check_update() {
-    const localChapterCount = countHandledOmegaChapters(this.mangaFolder, this.mangaCompressPath)
+    const localChapterCount = await storage('countHandledOmegaChapters', this.mangaFolder, this.mangaCompressPath)
 
     // 检查是否有更新（本地已下载 >= 可下载章节数 → 无更新）
     if (localChapterCount < this.chapterCount) {
@@ -277,14 +267,14 @@ export default class OmegaScans {
    */
   async download_chapter(
     chapter: any,
-    saveImageCount?: (imageCount: number) => void,
+    saveImageCount?: ChapterImageCountUpdate | ((imageCount: number) => void),
     repairName?: string
   ): Promise<boolean> {
     const chapterName = repairName ?? make_can_be_floder(chapter.name)
     const chapterFolder = path.join(this.mangaFolder, chapterName)
 
     // 已下载 跳过（双保险，外层循环已提前过滤）
-    if (this.chapter_exists(chapterFolder)) {
+    if (await this.chapter_exists(chapterFolder)) {
       return false
     }
     const chapterUrl = this.getChapterUrl(chapter)
@@ -361,10 +351,11 @@ export default class OmegaScans {
     const manifestPath = path.join(downloadingFolder, 'image-urls.json')
     const manifest = JSON.stringify(imageUrls)
     // 图片按序号命名，只有章节图片列表一致时才续用缓存。
-    if (!fs.existsSync(manifestPath) || fs.readFileSync(manifestPath, 'utf-8') !== manifest) {
-      fs.rmSync(imageFolder, { recursive: true, force: true })
-      fs.mkdirSync(downloadingFolder, { recursive: true })
-      fs.writeFileSync(manifestPath, manifest)
+    const previousManifest = await fs.promises.readFile(manifestPath, 'utf-8').catch(ignoreMissingFile)
+    if (previousManifest !== manifest) {
+      await fs.promises.rm(imageFolder, { recursive: true, force: true })
+      await fs.promises.mkdir(downloadingFolder, { recursive: true })
+      await writeFileAtomically(manifestPath, manifest)
     }
     for (let i = 0; i < imageUrls.length; i++) {
       const imageUrl = imageUrls[i]
@@ -373,19 +364,19 @@ export default class OmegaScans {
 
       this.onProgress?.message(`正在下载章节: ${chapter.name} (${i + 1}/${imageUrls.length})`)
 
-      const cachedImage = fs.statSync(imagePath, { throwIfNoEntry: false })
+      const cachedImage = await fs.promises.stat(imagePath).catch(ignoreMissingFile)
       if (!cachedImage?.isFile() || cachedImage.size < minimumPageSize) {
         // 只有下载成功并重命名的文件才能在下次任务中作为缓存使用。
         const temporaryImagePath = path.join(downloadingFolder, `${imageName}.part`)
         for (let attempt = 1; attempt <= 3; attempt++) {
           try {
             await this.download_image(imageUrl, temporaryImagePath)
-            const size = fs.statSync(temporaryImagePath).size
+            const { size } = await fs.promises.stat(temporaryImagePath)
             if (size < minimumPageSize) {
               throw new ChapterSourceError(`${imageName} 原图仅 ${size} 字节，低于 ${minimumPageSize} 字节`)
             }
-            fs.mkdirSync(imageFolder, { recursive: true })
-            fs.renameSync(temporaryImagePath, imagePath)
+            await fs.promises.mkdir(imageFolder, { recursive: true })
+            await fs.promises.rename(temporaryImagePath, imagePath)
             break
           } catch (error) {
             const message = `${this.name} ${chapter.name} 第 ${i + 1}/${imageUrls.length} 张图片下载失败`
@@ -412,17 +403,17 @@ export default class OmegaScans {
       this.onProgress?.subProgress(i + 1, imageUrls.length)
     }
 
-    if (this.chapter_exists(chapterFolder)) return false
-    await publishChapterWithArchives(
-      imageFolder,
-      chapterFolder,
-      imageUrls.length,
-      () => saveImageCount?.(imageUrls.length),
-      { archiveRoot: this.compressPath, numbered: true }
-    )
+    if (await this.chapter_exists(chapterFolder)) return false
+    const archiveOptions = { archiveRoot: this.compressPath, numbered: true }
+    if (typeof saveImageCount === 'function') {
+      await publishChapterWithArchives(imageFolder, chapterFolder, imageUrls.length,
+        () => saveImageCount(imageUrls.length), archiveOptions)
+    } else {
+      await chapterStorage.publish(imageFolder, chapterFolder, imageUrls.length, saveImageCount, archiveOptions)
+    }
     chapter.imageCount = imageUrls.length
     try {
-      fs.rmSync(downloadingFolder, { recursive: true, force: true })
+      await fs.promises.rm(downloadingFolder, { recursive: true, force: true })
     } catch (error) {
       write_log(`[chapter download]${this.name} ${chapter.name} 临时目录清理失败: ${error}`)
     }
@@ -432,7 +423,7 @@ export default class OmegaScans {
 
   async get_meta() {
     let meta: any = {}
-    const manga = getCatalogManga('omegascans', this.id)
+    const manga = await storage('getCatalogManga', 'omegascans', this.id)
     const series = manga?.payload
     const slug = manga?.slug ?? this.params.series_slug
     if (typeof slug !== 'string' || !/^[\w-]+$/.test(slug)) {
@@ -527,7 +518,7 @@ export default class OmegaScans {
       const indexB = b.name?.match(/\d+(?:\.\d+)?/)?.[0]
       return Number.parseFloat(indexA) - Number.parseFloat(indexB)
     })
-    if (pendingChapterRepairs(this.mangaFolder).size === 0) {
+    if ((await storage('pendingChapterRepairs', this.mangaFolder)).size === 0) {
       chapters = this.limitChaptersToDownload(chapters)
     }
 
@@ -538,19 +529,19 @@ export default class OmegaScans {
   private async save_meta() {
     const { meta } = this
     const metaJsonPath = path.join(this.metaFolder, 'meta.json')
-    const existingMeta = fs.existsSync(metaJsonPath) ? read_json(metaJsonPath) : null
+    const existingMeta = await pathExists(metaJsonPath) ? await readJson(metaJsonPath) : null
     const storedChapters = preserveChapterImageCounts(meta.chapters, existingMeta?.chapters, 'id')
     if (
       !existingMeta ||
       !existingMeta.chapters ||
       existingMeta.chapters.length < storedChapters.length
     ) {
-      writeMangaMetadata(metaJsonPath, { ...meta, chapters: storedChapters })
+      await saveMangaMetadata(metaJsonPath, { ...meta, chapters: storedChapters })
     }
 
     // 下载漫画封面
     const coverPath = path.join(this.metaFolder, 'cover.jpg')
-    if (!fs.existsSync(coverPath)) {
+    if (!(await pathExists(coverPath))) {
       if (!meta.cover) {
         write_log(`[manga cover]漫画 ${meta.title}，没有封面链接`)
         return
@@ -583,11 +574,11 @@ export default class OmegaScans {
         chapter.name + '.jpg'
       )
 
-      if (fs.existsSync(metaCacheChapterCover)) continue
-      if (fs.existsSync(metaChapterCover)) continue
+      if (await pathExists(metaCacheChapterCover)) continue
+      if (await pathExists(metaChapterCover)) continue
 
-      if (fs.existsSync(compressChapterCover)) continue
-      if (!fs.existsSync(chapterCover)) {
+      if (await pathExists(compressChapterCover)) continue
+      if (!(await pathExists(chapterCover))) {
         if (!chapter.cover) {
           write_log(`[manga cover]漫画 ${this.meta.title}, 章节 ${chapter.name}，没有封面链接`)
           continue
@@ -640,7 +631,7 @@ export default class OmegaScans {
         const reason = error instanceof Error ? error.message : String(error)
         throw new ChapterSourceError(`原图加载失败 ${url}，${reason}`, { cause: error })
       }
-      fs.writeFileSync(filePath, buffer)
+      await fs.promises.writeFile(filePath, buffer)
     } finally {
       await page.close().catch(() => {})
     }
@@ -648,35 +639,35 @@ export default class OmegaScans {
 
   async compress_manga() {
     // 复制元数据
-    copy_folder(this.metaFolder, path.join(this.mangaCompressPath, '.smanga'))
+    await copyFolder(this.metaFolder, path.join(this.mangaCompressPath, '.smanga'))
     const archived = new Set(
-      fs.readdirSync(this.mangaCompressPath, { withFileTypes: true })
+      (await fs.promises.readdir(this.mangaCompressPath, { withFileTypes: true }))
         .filter((entry) => entry.isFile() && /\.zip$/i.test(entry.name))
         .map((entry) => entry.name.slice(0, -4))
     )
-    const chapters = fs.readdirSync(this.mangaPath)
-    const repairs = pendingChapterRepairs(this.mangaPath)
-    const failedChapters = get_failed_chapters() || []
+    const chapters = await fs.promises.readdir(this.mangaPath)
+    const repairs = await storage('pendingChapterRepairs', this.mangaPath)
+    const failedChapters = await readFailedChapters()
     for (const chapter of chapters) {
       const fullPath = path.join(this.mangaPath, chapter)
       if (chapter.startsWith('.') || chapter.endsWith(chapterDownloadSuffix)) continue
       if (repairs.has(chapter)) continue
       if (failedChapters.includes(chapter)) continue
-      if (!fs.statSync(fullPath).isDirectory()) {
+      if (!(await fs.promises.stat(fullPath)).isDirectory()) {
         // 不是文件夹 直接复制
         const targetFile = path.join(this.mangaCompressPath, chapter)
-        fs.copyFileSync(fullPath, targetFile)
+        await fs.promises.copyFile(fullPath, targetFile)
       } else {
         // 是文件夹 压缩
-        const files = fs.readdirSync(fullPath)
+        const files = await fs.promises.readdir(fullPath)
         if (files.length === 0) {
           // 空文件夹，删除并跳过
-          fs.rmdirSync(fullPath)
+          await fs.promises.rmdir(fullPath)
           write_log(`[compress] 章节 ${chapter} 为空，跳过压缩并删除空目录`)
           continue
         }
         const compressChapterName = path.join(this.mangaCompressPath, chapter + '.zip')
-        if (archived.has(chapter) || fs.existsSync(compressChapterName)) continue
+        if (archived.has(chapter) || await pathExists(compressChapterName)) continue
         await zip_directory(fullPath, compressChapterName)
       }
     }

@@ -12,9 +12,11 @@
 import * as fs from 'fs'
 import path from 'path'
 import { delay, get_config, make_can_be_floder, write_log, dataRoot, TaskSkipError } from '#utils/index'
-import { cachedToomicsCover, getCatalogManga } from '#services/source-manga-catalog'
+import { toomicsCoverCandidates } from '#services/source-manga-catalog'
+import { storage } from '#services/storage-client'
+import { ignoreMissingFile, pathExists } from '#utils/async-file'
 import { humanScroll } from '#utils/human'
-import { preserveChapterImageCounts, writeMangaMetadata } from '#utils/chapter-meta'
+import { preserveChapterImageCounts, saveMangaMetadata } from '#utils/chapter-meta'
 import { toomicsBrowser } from '#api/browser'
 import { ToomicsBrowserSession } from './browser-session.js'
 
@@ -248,20 +250,20 @@ export class ToomicsMetaFetcher {
    *   - 写入 cover*.jpg、banner*.jpg、bannerBackground*.jpg、章节封面
    */
   private async downloadMeta(): Promise<void> {
-    const homeMeta = getCatalogManga('toomics', this.mangaId, this.langTag)
+    const homeMeta = await storage('getCatalogManga', 'toomics', this.mangaId, this.langTag)
 
     // 创建元数据和漫画目录
-    if (!fs.existsSync(this.metaFolder))
+    if (!(await pathExists(this.metaFolder)))
       await fs.promises.mkdir(this.metaFolder, { recursive: true })
-    if (!fs.existsSync(this.mangaFolder))
+    if (!(await pathExists(this.mangaFolder)))
       await fs.promises.mkdir(this.mangaFolder, { recursive: true })
 
     // 读取旧 meta.json（用于获取历史 banner/bannerBackground 和检测章节变化）
     const metaFile = path.join(this.metaFolder, 'meta.json')
     let oldMeta: ToomicsMeta | null = null
-    if (fs.existsSync(metaFile)) {
+    if (await pathExists(metaFile)) {
       try {
-        const rawData = fs.readFileSync(metaFile, 'utf-8')
+        const rawData = await fs.promises.readFile(metaFile, 'utf-8')
         oldMeta = JSON.parse(rawData)
       } catch { /* 忽略损坏的 meta.json */ }
     }
@@ -278,12 +280,12 @@ export class ToomicsMetaFetcher {
         ? homeMeta.payload.covers.filter((cover): cover is string => typeof cover === 'string')
         : []
       // 写入最新封面（overwrite=true，确保 cover.jpg 始终是最新的）
-      if (homeMeta.cover) this.downloadCover(homeMeta.cover, path.join(this.metaFolder, 'cover.jpg'), true)
+      if (homeMeta.cover) await this.downloadCover(homeMeta.cover, path.join(this.metaFolder, 'cover.jpg'), true)
 
       // 写入历史封面（overwrite=false，已有则跳过，避免重复IO）
-      covers.forEach((cover, index) => {
-        this.downloadCover(cover, path.join(this.metaFolder, `cover${index}.jpg`))
-      })
+      for (const [index, cover] of covers.entries()) {
+        await this.downloadCover(cover, path.join(this.metaFolder, `cover${index}.jpg`))
+      }
 
       if (covers.length > (this.meta?.covers?.length ?? 0)) {
         if (this.meta) this.meta.covers = covers
@@ -293,14 +295,15 @@ export class ToomicsMetaFetcher {
 
     // ---- Banner 历史保留 ----
     // 来源：meta.json 自维护（每次详情页抓取时合并新旧 banner URL）
-    this.mergeAndWriteBannerHistory(oldMeta, metaFile)
+    await this.mergeAndWriteBannerHistory(oldMeta, metaFile)
 
     // 写入章节封面（仅当本地不存在时写入）
     for (const chapter of this.chapters) {
       const chapterName = make_can_be_floder(chapter.name)
       const chapterCover = path.join(this.mangaFolder, chapterName + '.jpg')
-      if (!fs.existsSync(chapterCover) && toomicsBrowser.buffs[chapter.cover]) {
-        fs.writeFileSync(chapterCover, toomicsBrowser.buffs[chapter.cover])
+      const buffer = toomicsBrowser.buffs[chapter.cover]
+      if (buffer && !(await fs.promises.stat(chapterCover).catch(ignoreMissingFile))) {
+        await fs.promises.writeFile(chapterCover, buffer)
       }
     }
 
@@ -322,7 +325,7 @@ export class ToomicsMetaFetcher {
    * @param oldMeta  旧 meta.json 解析结果（可能为 null）
    * @param metaFile meta.json 文件路径
    */
-  private mergeAndWriteBannerHistory(oldMeta: ToomicsMeta | null, metaFile: string): void {
+  private async mergeAndWriteBannerHistory(oldMeta: ToomicsMeta | null, metaFile: string): Promise<void> {
     if (!this.meta) return
 
     // ---- 处理 banner ----
@@ -357,14 +360,14 @@ export class ToomicsMetaFetcher {
     // ---- 写入 meta.json ----
     // 条件：首次写入、有章节更新、或 banner/cover 有变化
     if (!oldMeta || this.metaUpdate || this.downloadMetaError) {
-      writeMangaMetadata(metaFile, this.meta)
+      await saveMangaMetadata(metaFile, this.meta)
 
       // 写入最新 banner / bannerBackground（始终覆盖为当前最新）
       if (toomicsBrowser.buffs[this.meta.banner]) {
-        fs.writeFileSync(path.join(this.metaFolder, 'banner.jpg'), toomicsBrowser.buffs[this.meta.banner])
+        await fs.promises.writeFile(path.join(this.metaFolder, 'banner.jpg'), toomicsBrowser.buffs[this.meta.banner])
       }
       if (toomicsBrowser.buffs[this.meta.bannerBackground]) {
-        fs.writeFileSync(
+        await fs.promises.writeFile(
           path.join(this.metaFolder, 'bannerBackground.jpg'),
           toomicsBrowser.buffs[this.meta.bannerBackground]
         )
@@ -374,18 +377,16 @@ export class ToomicsMetaFetcher {
       // 注意：历史 banner 的 buffer 无法回溯，仅当对应 URL 恰好在当前浏览器 buffs 中时写入
       for (let i = 0; i < newBanners.length; i++) {
         const bannerFile = path.join(this.metaFolder, `banner${i}.jpg`)
-        if (!fs.existsSync(bannerFile)) {
-          if (toomicsBrowser.buffs[newBanners[i]]) {
-            fs.writeFileSync(bannerFile, toomicsBrowser.buffs[newBanners[i]])
-          }
+        const buffer = toomicsBrowser.buffs[newBanners[i]]
+        if (buffer && !(await fs.promises.stat(bannerFile).catch(ignoreMissingFile))) {
+          await fs.promises.writeFile(bannerFile, buffer)
         }
       }
       for (let i = 0; i < newBgBanners.length; i++) {
         const bgFile = path.join(this.metaFolder, `bannerBackground${i}.jpg`)
-        if (!fs.existsSync(bgFile)) {
-          if (toomicsBrowser.buffs[newBgBanners[i]]) {
-            fs.writeFileSync(bgFile, toomicsBrowser.buffs[newBgBanners[i]])
-          }
+        const buffer = toomicsBrowser.buffs[newBgBanners[i]]
+        if (buffer && !(await fs.promises.stat(bgFile).catch(ignoreMissingFile))) {
+          await fs.promises.writeFile(bgFile, buffer)
         }
       }
     } else {
@@ -402,21 +403,25 @@ export class ToomicsMetaFetcher {
    * @param localPath 目标保存路径
    * @param overWrite 是否覆盖已有文件
    */
-  private downloadCover(url: string, localPath: string, overWrite = false): void {
-    if (!overWrite && fs.existsSync(localPath)) return
+  private async downloadCover(url: string, localPath: string, overWrite = false): Promise<void> {
+    if (!overWrite && await fs.promises.stat(localPath).catch(ignoreMissingFile)) return
 
     const sharedCache = get_config('toomics')?.coverCache || path.join(dataRoot, 'data', 'toomics-covers')
-    const imagePath = cachedToomicsCover(sharedCache, this.langTag, this.mangaId, url) ??
-      cachedToomicsCover(this.config.coverCache, this.langTag, this.mangaId, url)
-    if (!imagePath) return
+    const candidates = new Set([
+      ...toomicsCoverCandidates(sharedCache, this.langTag, this.mangaId, url),
+      ...toomicsCoverCandidates(this.config.coverCache, this.langTag, this.mangaId, url),
+    ])
+    for (const imagePath of candidates) {
+      const stat = await fs.promises.stat(imagePath).catch(ignoreMissingFile)
+      if (!stat) continue
 
-    const stat = fs.statSync(imagePath)
-    if (stat.size < 1000) {
-      console.error('封面图片大小异常，请检查全部漫画获取程序', imagePath)
+      if (stat.size < 1000) {
+        console.error('封面图片大小异常，请检查全部漫画获取程序', imagePath)
+        return
+      }
+      await fs.promises.copyFile(imagePath, localPath)
       return
     }
-
-    fs.copyFileSync(imagePath, localPath)
   }
 
   /**

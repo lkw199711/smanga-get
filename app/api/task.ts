@@ -27,6 +27,7 @@ import {
 import ToomicsDayUpdate from '#services/toomics-update'
 import ToZip from '#services/tozip'
 import { resetGentlemanAccessProbeDecision } from '#services/gentleman-auth'
+import { flushLogOperations } from '#utils/log-file'
 import {
   captureErrorSnapshot,
   dataRoot,
@@ -37,6 +38,7 @@ import {
   isTaskSkipError,
   executeTaskCompletionAction,
   write_log,
+  type TaskCompletionAction,
 } from '#utils/index'
 
 const taskFile = path.join(dataRoot || '', 'data', 'task.json')
@@ -573,7 +575,8 @@ export class MangaTask {
   constructor(
     tasks: taskType[],
     serviceFactory?: TaskServiceFactory,
-    private complete: typeof executeTaskCompletionAction = executeTaskCompletionAction
+    private complete: (action: TaskCompletionAction, canComplete: () => boolean) => void | Promise<void>
+      = executeTaskCompletionAction
   ) {
     this.tasks = tasks.map(ensureTaskIdentity)
     this.serviceFactory = serviceFactory ?? ((task, reporter) =>
@@ -865,13 +868,20 @@ export class MangaTask {
       try {
         await close_all_browsers()
         if (this.tasks.length) continue
+        if (this.completionAction) {
+          await flushLogOperations()
+          if (this.tasks.length) continue
+        }
         const action = this.completionAction
+        if (action) {
+          await this.complete(action, () => this.tasks.length === 0)
+          if (this.tasks.length) continue
+        }
         this.savedCookie = false
         if (!this.stopped.size) {
           this.progress.clear()
           this.lastSite = null
         }
-        if (action) await this.complete(action)
         return
       } finally {
         this.finalizing = false
@@ -880,7 +890,7 @@ export class MangaTask {
   }
 
   private async runSite(site: TaskQueueKey, firstTask: taskType) {
-    const scheduler = site === 'toomics' || !(this.scheduler instanceof AntiBotScheduler)
+    const scheduler: TaskScheduler = site === 'toomics' || !(this.scheduler instanceof AntiBotScheduler)
       ? this.scheduler
       : this.passThrough
     let task: taskType | undefined = firstTask
@@ -903,6 +913,7 @@ export class MangaTask {
       }
     } finally {
       await closeSiteBrowsers(site)
+      await scheduler.flush?.()
     }
   }
 

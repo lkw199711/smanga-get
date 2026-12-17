@@ -74,14 +74,17 @@ export function toomicsCoverFile(directory: string | undefined, language: string
   return path.join(directory, language, `${id}-${hash}-${name.slice(-120)}`)
 }
 
-export function cachedToomicsCover(directory: string | undefined, language: string, id: number, url: string) {
-  const scoped = toomicsCoverFile(directory, language, id, url)
-  if (scoped && fs.existsSync(scoped)) return scoped
+export function toomicsCoverCandidates(directory: string | undefined, language: string, id: number, url: string) {
   const name = fileNameForCover(url)
-  if (!directory || !name) return
+  if (!directory || !name) return []
+  const scoped = toomicsCoverFile(directory, language, id, url)
   // 老缓存按数字 ID 命名，保留读取兼容，新的缓存由语言区分。
   const legacy = path.join(directory, `${id}-${name}`)
-  if (fs.existsSync(legacy)) return legacy
+  return scoped ? [scoped, legacy] : [legacy]
+}
+
+export function cachedToomicsCover(directory: string | undefined, language: string, id: number, url: string) {
+  return toomicsCoverCandidates(directory, language, id, url).find((file) => fs.existsSync(file))
 }
 
 function normalizeManga(website: Website, value: unknown, observedAt: string, scanLanguage?: string, coverDirectory?: string): CatalogManga | undefined {

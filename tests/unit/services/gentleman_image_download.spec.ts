@@ -12,10 +12,13 @@ import { gentlemanBrowser } from '#api/browser'
 import { MangaTask } from '#api/task'
 import MangaResult from '#models/manga_result'
 import { PassThroughScheduler } from '#services/scheduler'
+import { chapterStorage } from '#services/storage-client'
+import { storageOperations } from '#services/storage-operations'
 import { getTestDataRoot } from '#tests/helpers/test_data_dir'
 import { assertGentlemanDownloadResult } from '#tests/helpers/download_assertions'
 import { get_config, set_config } from '#utils/index'
 import { hasChapterRepair, markChapterForRepair } from '#utils/chapter-repair'
+import { writeChapterImageCount } from '#utils/chapter-meta'
 import { zip_directory } from '#utils/zip'
 
 const pageBuffer = (text: string) => Buffer.from(text.padEnd(300))
@@ -241,7 +244,7 @@ test.group('Gentleman image download', (group) => {
 
     const chapter = { name: 'Detail Page Test 1話', url: chapterUrl, imageNum: 2, images: [] }
     const chapterPath = path.join(downloadPath, 'Detail Page Test', chapter.name)
-    fs.mkdirSync(chapterPath)
+    fs.mkdirSync(chapterPath, { recursive: true })
     fs.writeFileSync(path.join(chapterPath, 'old.jpg'), 'previous original')
     markChapterForRepair(chapterPath, 2)
     try {
@@ -475,14 +478,17 @@ test.group('Gentleman image download', (group) => {
     const secondViewUrl = 'https://www.wnacg.ru/photos-view-id-622.html'
     const pageProgressPath = path.join(root, 'pagination-recovery', '.gentleman-pages.jsonl')
     fs.mkdirSync(path.dirname(pageProgressPath), { recursive: true })
+    fs.writeFileSync(pageProgressPath, [
+      JSON.stringify({
+        pageNumber: 1,
+        pageUrl: firstPageUrl,
+        nextPageUrl: secondPageUrl,
+        viewUrls: [firstViewUrl],
+      }),
+      '{"pageNumber":2,',
+    ].join('\n'))
 
     const pages = new Map<string, string>([
-      [
-        firstPageUrl,
-        `<div class="gallary_wrap"><a href="/photos-view-id-621.html">first</a></div>
-         <div class="comment_wrap"></div>
-         <div class="paginator"><span class="next"><a href="/photos-index-page-2-aid-62.html">後頁</a></span><div class="f_right"></div>`,
-      ],
       [
         secondPageUrl,
         `<div class="gallary_wrap"><a href="/photos-view-id-622.html">second</a></div>
@@ -504,6 +510,7 @@ test.group('Gentleman image download', (group) => {
       options: { retry?: number }
     ) => {
       assert.equal(options.retry, 1)
+      assert.equal(url, secondPageUrl)
       if (url === secondPageUrl) {
         secondPageAttempts++
         if (secondPageAttempts === 1) {
@@ -696,11 +703,13 @@ test.group('Gentleman image download', (group) => {
         if (target === archive) throw new Error('archive locked')
         rename(source, target)
       })
+      const publish = mock.method(chapterStorage, 'publish', storageOperations.publishChapter)
       try {
         await assert.rejects(async () => {
           await (service as any).download_chapter_images(chapter, chapterName)
         }, /archive locked/)
       } finally {
+        publish.mock.restore()
         locked.mock.restore()
       }
       assert.deepEqual(fs.readFileSync(archive), oldZip)
@@ -956,6 +965,7 @@ test.group('Gentleman image download', (group) => {
       gentlemanBrowser.browser = { connected: true, async close() {} } as any
       service.get_chapters = async () => []
       ;(service as any).ensureKoreanMangaAccess = async () => {}
+      fs.mkdirSync(path.join(downloadPath, task.name), { recursive: true })
       fs.writeFileSync(path.join(downloadPath, task.name, '001001.jpg'), 'original page')
 
       let nextTaskRan = false
@@ -1015,7 +1025,9 @@ test.group('Gentleman image download', (group) => {
       fs.mkdirSync(source)
       fs.writeFileSync(path.join(source, '001001.jpg'), 'page one')
       fs.writeFileSync(path.join(source, '002001.jpg'), 'page two')
-      ;(service as any).write_meta(chapter, 2)
+      writeChapterImageCount(path.join(downloadPath, name, '.smanga', 'meta.json'), chapter, 'name', 2, {
+        title: name, website: task.website, id: task.id, url: task.url,
+      })
     }
 
     const archive = path.join(organizePath, name)

@@ -94,17 +94,17 @@ function pickId(meta: JsonRecord) {
   return meta.id ?? meta.targetId ?? meta.mangaId ?? meta.comicId ?? meta.series_id
 }
 
-function safeStat(filePath: string) {
+async function safeStat(filePath: string) {
   try {
-    return fs.statSync(filePath)
+    return await fs.promises.stat(filePath)
   } catch {
     return null
   }
 }
 
-function safeReadDir(dir: string) {
+async function safeReadDir(dir: string) {
   try {
-    return fs.readdirSync(dir, { withFileTypes: true })
+    return await fs.promises.readdir(dir, { withFileTypes: true })
   } catch {
     return []
   }
@@ -118,9 +118,9 @@ function isImageFile(filePath: string) {
   return imageExtensions.has(path.extname(filePath).toLocaleLowerCase())
 }
 
-function readJsonFile(filePath: string): JsonRecord | null {
+async function readJsonFile(filePath: string): Promise<JsonRecord | null> {
   try {
-    const raw = fs.readFileSync(filePath, 'utf-8').trim()
+    const raw = (await fs.promises.readFile(filePath, 'utf-8')).trim()
     if (!raw) return null
 
     const json = JSON.parse(raw)
@@ -185,26 +185,25 @@ function getMetaFolder(metaFile: string) {
   return path.dirname(metaFile)
 }
 
-function getMangaFolderFromMetaFolder(metaFolder: string) {
+async function getMangaFolderFromMetaFolder(metaFolder: string) {
   if (path.basename(metaFolder) === '.smanga') return path.dirname(metaFolder)
 
   const basename = path.basename(metaFolder)
   if (basename.endsWith('-smanga-info')) {
     const sibling = path.join(path.dirname(metaFolder), basename.replace(/-smanga-info$/, ''))
-    return safeStat(sibling)?.isDirectory() ? sibling : metaFolder
+    return (await safeStat(sibling))?.isDirectory() ? sibling : metaFolder
   }
 
   return metaFolder
 }
 
-function getFolderMangaName(metaFolder: string) {
-  const folder = getMangaFolderFromMetaFolder(metaFolder)
+function getFolderMangaName(folder: string) {
   const name = path.basename(folder)
 
   return name.endsWith('-smanga-info') ? name.replace(/-smanga-info$/, '') : name
 }
 
-function findLocalCover(metaFolder: string) {
+async function findLocalCover(metaFolder: string) {
   const preferredNames = [
     'cover.jpg',
     'cover.jpeg',
@@ -220,10 +219,10 @@ function findLocalCover(metaFolder: string) {
 
   for (const fileName of preferredNames) {
     const filePath = path.join(metaFolder, fileName)
-    if (safeStat(filePath)?.isFile()) return filePath
+    if ((await safeStat(filePath))?.isFile()) return filePath
   }
 
-  const imageFiles = safeReadDir(metaFolder)
+  const imageFiles = (await safeReadDir(metaFolder))
     .filter((entry) => entry.isFile() && isImageFile(entry.name))
     .map((entry) => entry.name)
     .sort((a, b) => {
@@ -320,11 +319,11 @@ function findLatestChapter(chapters: MangaChapterSummary[]) {
   return sortChaptersForLatest(chapters)[0]
 }
 
-function countDownloadedChapters(sourcePath: string) {
-  const stat = safeStat(sourcePath)
+async function countDownloadedChapters(sourcePath: string) {
+  const stat = await safeStat(sourcePath)
   if (!stat?.isDirectory()) return 0
 
-  return safeReadDir(sourcePath).filter((entry) => {
+  return (await safeReadDir(sourcePath)).filter((entry) => {
     if (entry.name.startsWith('.')) return false
     if (entry.isDirectory()) return true
     return entry.isFile() && entry.name.toLocaleLowerCase().endsWith('.zip')
@@ -355,7 +354,7 @@ function addAllowedRoot(roots: string[], root: unknown) {
   roots.push(normalizeAbsolutePath(root))
 }
 
-function getAllowedRoots() {
+async function getAllowedRoots() {
   const config = get_config() || {}
   const roots: string[] = []
 
@@ -376,17 +375,18 @@ function getAllowedRoots() {
   addAllowedRoot(roots, config.toomics?.coverCache || path.join(dataRoot, 'data', 'toomics-covers'))
 
   const seen = new Set<string>()
-  return roots.filter((root) => {
-    const stat = safeStat(root)
-    if (!stat?.isDirectory()) return false
+  const allowed: string[] = []
+  for (const root of roots) {
+    const stat = await safeStat(root)
+    if (!stat?.isDirectory()) continue
 
-    const realRoot = fs.realpathSync(root)
+    const realRoot = await fs.promises.realpath(root)
     const key = realRoot.toLocaleLowerCase()
-    if (seen.has(key)) return false
+    if (seen.has(key)) continue
     seen.add(key)
-
-    return true
-  })
+    allowed.push(root)
+  }
+  return allowed
 }
 
 function isInsideRoot(filePath: string, root: string) {
@@ -521,15 +521,15 @@ export function decodeMangaFileToken(token: string) {
   }
 }
 
-export function resolveAllowedMangaAsset(token: string) {
+export async function resolveAllowedMangaAsset(token: string) {
   const filePath = decodeMangaFileToken(token)
   if (!filePath || !isImageFile(filePath)) return null
 
-  const stat = safeStat(filePath)
+  const stat = await safeStat(filePath)
   if (!stat?.isFile()) return null
 
-  const realFile = fs.realpathSync(filePath)
-  const allowed = getAllowedRoots().some((root) => isInsideRoot(realFile, root))
+  const realFile = await fs.promises.realpath(filePath)
+  const allowed = (await getAllowedRoots()).some((root) => isInsideRoot(realFile, root))
 
   return allowed ? realFile : null
 }
@@ -538,14 +538,14 @@ export async function indexMangaMetaFile(metaFile: string, source: MangaIndexSou
   await ensureMangaIndexSchema()
 
   const normalizedMetaFile = normalizeAbsolutePath(metaFile)
-  const meta = readJsonFile(normalizedMetaFile)
-  const stat = safeStat(normalizedMetaFile)
+  const meta = await readJsonFile(normalizedMetaFile)
+  const stat = await safeStat(normalizedMetaFile)
   if (!meta || !stat?.isFile()) return null
 
   const metaFolder = getMetaFolder(normalizedMetaFile)
-  const fallbackSourcePath = getMangaFolderFromMetaFolder(metaFolder)
+  const fallbackSourcePath = await getMangaFolderFromMetaFolder(metaFolder)
   const sourcePath = source.sourcePath ? normalizeAbsolutePath(source.sourcePath) : fallbackSourcePath
-  const folderName = getFolderMangaName(metaFolder)
+  const folderName = getFolderMangaName(fallbackSourcePath)
   const website = source.website || pickString(meta.website) || 'local'
   const status = pickString(meta.status, meta.mangaStatus)
   const chapters = normalizeChapters(meta)
@@ -556,9 +556,9 @@ export async function indexMangaMetaFile(metaFile: string, source: MangaIndexSou
   const updatedAtSite = normalizeDateValue(
     meta.updateDate ?? meta.updatedAt ?? meta.renewal_time ?? meta.publishDate ?? latestChapter?.date
   )
-  const coverPath = findLocalCover(metaFolder)
+  const coverPath = await findLocalCover(metaFolder)
   const chapterCount =
-    chapters.length || pickNumber(meta.chapterCount, meta.count, meta.total, meta.totalChapter) || countDownloadedChapters(sourcePath)
+    chapters.length || pickNumber(meta.chapterCount, meta.count, meta.total, meta.totalChapter) || await countDownloadedChapters(sourcePath)
 
   const manga = await MangaResult.updateOrCreate(
     { identityKey: buildIdentityKey(website, meta, normalizedMetaFile, name) },

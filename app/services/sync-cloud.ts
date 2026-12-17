@@ -1,6 +1,7 @@
 import fs from 'fs'
 import path from 'path'
-import { copy_folder, get_config, update_sync_cloud_time } from '#utils/index'
+import { pathExists } from '#utils/async-file'
+import { copyFolder, get_config, update_sync_cloud_time } from '#utils/index'
 
 class SyncCloud {
   mangaFloder: string = ''
@@ -27,7 +28,7 @@ class SyncCloud {
   }
 
   async start() {
-    const items = fs.readdirSync(this.mangaFloder)
+    const items = await fs.promises.readdir(this.mangaFloder)
     // 过滤出需要处理的项
     const validItems = items.filter((item) => !/zip/.test(item) && !/smanga-info/.test(item))
     this.onProgress?.setTotal(validItems.length)
@@ -43,13 +44,13 @@ class SyncCloud {
       } else if (/smanga-info/.test(fileName)) {
       } else {
         this.onProgress?.message(`正在同步: ${fileName}`)
-        if (!fs.existsSync(outMangaPath)) {
-          fs.mkdirSync(outMangaPath, { recursive: true })
+        if (!(await pathExists(outMangaPath))) {
+          await fs.promises.mkdir(outMangaPath, { recursive: true })
         }
 
         // 复制元数据文件夹
         let oldMetaFolder = `${filePath}-smanga-info`
-        if (fs.existsSync(`${filePath}\\.smanga`)) {
+        if (await pathExists(`${filePath}\\.smanga`)) {
           oldMetaFolder = `${filePath}\\.smanga`
         }
 
@@ -58,16 +59,16 @@ class SyncCloud {
           newMetaFolder = `${this.outFloder}\\${fileName}\\.smanga`
         }
 
-        if (fs.existsSync(oldMetaFolder)) {
+        if (await pathExists(oldMetaFolder)) {
           // skip if meta folder is not modified
-          const stat = fs.statSync(oldMetaFolder)
+          const stat = await fs.promises.stat(oldMetaFolder)
           if (stat.mtimeMs <= this.latestSyncCloud) continue
 
-          copy_folder(oldMetaFolder, newMetaFolder)
+          await copyFolder(oldMetaFolder, newMetaFolder)
         }
 
         // 漫画文件夹为空 跳过
-        if (fs.readdirSync(filePath).length === 0) {
+        if ((await fs.promises.readdir(filePath)).length === 0) {
           console.log('漫画文件夹为空', fileName)
           continue
         }
@@ -80,7 +81,7 @@ class SyncCloud {
         )
 
         // 更新最新同步时间
-        update_sync_cloud_time(this.website)
+        await update_sync_cloud_time(this.website)
 
         console.log('压缩完成', fileName)
         this.onProgress?.report(`${fileName} 同步完成`)
@@ -92,7 +93,7 @@ class SyncCloud {
   async zipAndRemoveFolders(sourceDir: string, outputPath: string, latestSyncCloud: number) {
     try {
       // 读取目录内容
-      const items = fs.readdirSync(sourceDir, { withFileTypes: true })
+      const items = await fs.promises.readdir(sourceDir, { withFileTypes: true })
 
       // 处理每个子文件夹
       for (const item of items) {
@@ -105,10 +106,10 @@ class SyncCloud {
         if (sourceFile === outputFile) continue
 
         // skip if file is not modified
-        const stat = fs.statSync(sourceFile)
+        const stat = await fs.promises.stat(sourceFile)
         if (stat.mtimeMs <= latestSyncCloud) continue
 
-        fs.copyFileSync(sourceFile, outputFile)
+        await fs.promises.copyFile(sourceFile, outputFile)
 
         console.log('复制完成', item.name)
       }

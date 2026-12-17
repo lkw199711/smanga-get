@@ -11,6 +11,7 @@
 
 import 'reflect-metadata'
 import { Ignitor, prettyPrintError } from '@adonisjs/core'
+import { flushLogOperations } from '#utils/log-file'
 import { checkDataDirectory } from '../start/check_data_directory.js'
 
 /**
@@ -35,9 +36,13 @@ new Ignitor(APP_ROOT, { importer: IMPORTER })
     app.booting(async () => {
       await import('#start/env')
       await checkDataDirectory()
+      const { startConfigCache } = await import('#utils/index')
+      const stopConfigCache = await startConfigCache()
+      app.terminating(stopConfigCache)
     })
     app.listen('SIGTERM', () => app.terminate())
     app.listenIf(app.managedByPm2, 'SIGINT', () => app.terminate())
+    app.terminating(flushLogOperations)
   })
   .httpServer()
   .start()

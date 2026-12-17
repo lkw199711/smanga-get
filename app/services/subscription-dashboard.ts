@@ -1,15 +1,13 @@
 import { createHash } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { subscribe_read } from '#api/subsribe'
 import { mangaTask } from '#api/task'
-import { chapterRepairStore, repairPathKey, type RepairMark } from '#services/chapter-repair-store'
+import { repairPathKey, type RepairMark } from '#services/chapter-repair-store'
+import { storage } from '#services/storage-client'
 import { resolveChapterRepairTask, type RepairSiteKey } from '#services/chapter-repair-download'
 import { encodeMangaFileToken, ensureMangaIndexSchema } from '#services/manga_index'
-import { listSourceCatalog, type CatalogManga } from '#services/source-manga-catalog'
-import { subscriptionDatabase } from '#services/subscription-schema'
+import type { CatalogManga } from '#services/source-manga-catalog'
 import type { ChapterRepairSelection, subsribeType } from '#type/index.js'
-import { clearChapterRepairMarks, pendingChapterRepairs, resolveChapterRepairDirectory } from '#utils/chapter-repair'
 import { get_config, make_can_be_floder } from '#utils/index'
 import { isToomicsManga, sourceMangaKey, subscriptionKey, toomicsLanguage } from '#utils/source-manga-identity'
 
@@ -28,14 +26,6 @@ type Book = {
   coverPath?: string
   remoteCover?: string
 }
-type LocalBook = {
-  website: string
-  manga_id: string | null
-  source_path: string | null
-  cover_path: string | null
-  remote_cover: string | null
-}
-
 export function isDashboardSite(site: unknown): site is DashboardSite {
   return site === 'toomics' || site === 'omegascans' || site === 'gentleman'
 }
@@ -82,7 +72,7 @@ async function dashboardBooks(site: DashboardSite) {
   await ensureMangaIndexSchema()
   const config = get_config() ?? {}
   const books = new Map<string, Book>()
-  for (const item of subscribe_read()) {
+  for (const item of await storage('subscribe_read')) {
     if (subscriptionSite(item) !== site) continue
     const key = subscriptionKey(item)
     const language = site === 'toomics' ? languageOf(item) : undefined
@@ -90,7 +80,7 @@ async function dashboardBooks(site: DashboardSite) {
       language, subscription: item, task: item, marks: [], remoteCover: item.cover })
   }
   if (site !== 'gentleman') {
-    for (const source of listSourceCatalog(site)) {
+    for (const source of await storage('listSourceCatalog', site)) {
       const key = sourceMangaKey(site, source.id, source.language)
       const existing = books.get(key)
       const task = catalogTask(source)
@@ -114,9 +104,7 @@ async function dashboardBooks(site: DashboardSite) {
       byName.set(key, matches)
     }
   }
-  const localRows = subscriptionDatabase().prepare(`SELECT website, manga_id, source_path, cover_path, remote_cover
-    FROM manga_results WHERE website = ? OR website LIKE ? ORDER BY crawled_at DESC`)
-    .all(site, site === 'toomics' ? 'toomics-%' : site) as LocalBook[]
+  const localRows = await storage('listIndexedManga', site)
   const localPathMatches = new Map<string, Book | null>()
   const indexed = new Set<Book>()
   for (const row of localRows) {
@@ -142,7 +130,7 @@ async function dashboardBooks(site: DashboardSite) {
   }
 
   const issueBooks = new Map<string, RepairMark[]>()
-  for (const { manga, mark } of chapterRepairStore().listIndexed()) {
+  for (const { manga, mark } of await storage('listIndexedRepairs')) {
     const marks = issueBooks.get(manga) ?? []
     marks.push(mark)
     issueBooks.set(manga, marks)
@@ -234,7 +222,7 @@ export async function clearSubscriptionIssues(site: DashboardSite, key: string, 
   if (mangaTask.hasQueuedChapterRepair({ website: site, name: path.basename(book.manga), langTag: book.language }, chapters)) {
     throw new Error('所选章节已有排队、执行中或等待验证的补缺任务，请稍后再清除')
   }
-  return clearChapterRepairMarks(book.manga, selection)
+  return storage('clearChapterRepairMarks', book.manga, selection)
 }
 
 export async function createSubscriptionRepairTask(site: DashboardSite, key: string, selected: string[]) {
@@ -242,14 +230,13 @@ export async function createSubscriptionRepairTask(site: DashboardSite, key: str
   if (!book?.manga) throw new Error('没有找到待补缺的章节，请刷新后重试')
   const configuredRoot = get_config(book.scope)?.downloadPath
   if (!configuredRoot) throw new Error('请先配置该站点的下载目录')
-  const root = resolveChapterRepairDirectory(configuredRoot)
+  const root = await storage('resolveChapterRepairDirectory', configuredRoot)
   if (!(await fs.stat(root).catch(() => undefined))?.isDirectory() ||
     repairPathKey(path.dirname(book.manga)) !== repairPathKey(root) ||
-    repairPathKey(resolveChapterRepairDirectory(book.manga)) !== repairPathKey(book.manga)) {
+    repairPathKey(await storage('resolveChapterRepairDirectory', book.manga)) !== repairPathKey(book.manga)) {
     throw new Error('漫画下载目录当前不可用，请检查配置后重试')
   }
-  const pending = pendingChapterRepairs(book.manga)
-  const marks = chapterRepairStore().list(book.manga).filter(({ name }) => pending.has(name))
+  const marks = await storage('listPendingRepairMarks', book.manga)
   const names = new Set(selected)
   const targets = marks.filter(({ name }) => names.has(name))
   if (targets.length !== names.size) throw new Error('部分章节已更新，请刷新后重新选择')
@@ -261,8 +248,9 @@ export async function createSubscriptionRepairTask(site: DashboardSite, key: str
   if (site === 'gentleman' && !task.url && task.repairChapters?.length !== targets.length) {
     throw new Error('部分章节缺少原站链接，请检查后重新选择')
   }
-  const current = chapterRepairStore()
-  if (targets.some(({ name, backupId }) => current.get(book.manga!, name)?.backupId !== backupId)) {
+  const current = await storage('listPendingRepairMarks', book.manga)
+  const selectedMarks = new Map(current.map(({ name, backupId }) => [name, backupId]))
+  if (targets.some(({ name, backupId }) => selectedMarks.get(name) !== backupId)) {
     throw new Error('部分章节已更新，请刷新后重新选择')
   }
   return { ...task, repairSelection: targets.map(({ name, backupId }) => ({ name, backupId })) }

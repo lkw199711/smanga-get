@@ -35,7 +35,7 @@ export default class MangasController {
     }
   }
 
-  cover({ request, response }: HttpContext) {
+  async cover({ request, response }: HttpContext) {
     const token = request.input('file')
 
     if (!token || typeof token !== 'string') {
@@ -45,7 +45,7 @@ export default class MangasController {
       })
     }
 
-    const filePath = resolveAllowedMangaAsset(token)
+    const filePath = await resolveAllowedMangaAsset(token)
     if (!filePath) {
       return response.status(404).json({
         code: 404,

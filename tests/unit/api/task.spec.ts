@@ -1,9 +1,11 @@
 import fs from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
+import { mock } from 'node:test'
 import { test } from '@japa/runner'
 import { MangaTask, task_read, task_remove, task_write } from '#api/task'
 import { omegascansBrowser, recordTaskCookieSave } from '#api/browser'
 import type { taskType } from '#type/index.js'
-import { get_config, replace_config, set_config, TaskAbortError, TaskPauseError } from '#utils/index'
+import { get_config, get_config_path, replace_config, save_config, set_config, startConfigCache, TaskAbortError, TaskPauseError } from '#utils/index'
 import { getTestDataFile, resetTestDataDir } from '#tests/helpers/test_data_dir'
 
 function makeTask(params: Partial<taskType> = {}): taskType {
@@ -298,6 +300,7 @@ test.group('task queue', (group) => {
     test(`${action} 等待人工认证和所有站点收尾，且只执行一次`, async ({ assert }) => {
       const originalConfig = get_config()
       set_config({ endAfterSetCookie: true, shutdownAfterSetCookie: action === 'shutdown' })
+      const stopConfigCache = await startConfigCache()
       const started: string[] = []
       const actions: string[] = []
       const close = Promise.withResolvers<void>()
@@ -322,7 +325,21 @@ test.group('task queue', (group) => {
       try {
         queue.setParallel(true)
         await nextTurn()
-        assert.equal(queue.snapshot().completionAction, action)
+        const readFileSync = fs.readFileSync
+        const reads = mock.method(fs, 'readFileSync', (...args: Parameters<typeof fs.readFileSync>) => {
+          assert.notEqual(args[0], get_config_path())
+          return readFileSync(...args)
+        })
+        syncBuiltinESMExports()
+        try {
+          assert.equal(queue.snapshot().completionAction, action)
+          await save_config({ endAfterSetCookie: false, shutdownAfterSetCookie: false })
+          assert.isNull(queue.snapshot().completionAction)
+          await save_config({ endAfterSetCookie: true, shutdownAfterSetCookie: action === 'shutdown' })
+        } finally {
+          reads.mock.restore()
+          syncBuiltinESMExports()
+        }
         assert.isTrue(queue.beginManualAuth('gentleman'))
         assert.isTrue(queue.endManualAuth('gentleman', true))
         await nextTurn()
@@ -335,6 +352,7 @@ test.group('task queue', (group) => {
       } finally {
         close.resolve()
         await queue.run()
+        stopConfigCache()
         replace_config(originalConfig ?? {})
       }
     })

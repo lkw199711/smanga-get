@@ -15,6 +15,7 @@ import { toomicsBrowser, toomicsBrowserNoUser, UseBrowser } from '#api/browser'
 import fs from 'fs'
 import path from 'node:path'
 import { delay, get_config, dataRoot, write_log } from '#utils/index'
+import { ignoreMissingFile, pathExists, writeFileAtomically } from '#utils/async-file'
 import { humanScroll } from '#utils/human'
 import { toomicsCoverFile } from '#services/source-manga-catalog'
 import { publishToomicsScan } from '#services/toomics-catalog-scan'
@@ -76,17 +77,17 @@ export default class ToomicsAll {
     const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
     const snapshotFile = path.join(snapshotDir, `${today}-${this.langTag}-all.json`)
 
-    if (fs.existsSync(snapshotFile)) {
+    if (await pathExists(snapshotFile)) {
       try {
-        const snapshot = JSON.parse(fs.readFileSync(snapshotFile, 'utf-8'))
+        const snapshot = JSON.parse(await fs.promises.readFile(snapshotFile, 'utf-8'))
         const mangas = snapshot.mangas || []
         // 空快照（manga_count=0）必定是上次扫描失败产生的无效数据，丢弃并重新扫描
         if (mangas.length === 0) {
-          fs.unlinkSync(snapshotFile)
+          await fs.promises.unlink(snapshotFile)
           write_log('[toomics all] 当日快照为空（上次扫描失败），删除并重新扫描')
         } else {
           mangas.sort(() => Math.random() - 0.5)
-          publishToomicsScan(mangas, this.langTag, fs.statSync(snapshotFile).mtime.toISOString(), this.coverPath)
+          await publishToomicsScan(mangas, this.langTag, (await fs.promises.stat(snapshotFile)).mtime.toISOString(), this.coverPath)
           write_log(`[toomics all] 使用当日快照，${mangas.length} 部漫画（跳过浏览器扫描）`)
           return
         }
@@ -152,17 +153,17 @@ export default class ToomicsAll {
       }
 
       // Step 5: 写入快照（直接写目标文件，避免 Docker 9p 跨文件系统 temp→rename 不可见问题）
-      fs.mkdirSync(snapshotDir, { recursive: true })
+      await fs.promises.mkdir(snapshotDir, { recursive: true })
       const snapshotData = {
         scan_date: today,
         lang_tag: this.langTag,
         manga_count: mangas.length,
         mangas,
       }
-      fs.writeFileSync(snapshotFile, JSON.stringify(snapshotData, null, 2), 'utf-8')
+      await fs.promises.writeFile(snapshotFile, JSON.stringify(snapshotData, null, 2), 'utf-8')
 
-      this.saveCovers(mangas)
-      publishToomicsScan(mangas, this.langTag, fs.statSync(snapshotFile).mtime.toISOString(), this.coverPath)
+      await this.saveCovers(mangas)
+      await publishToomicsScan(mangas, this.langTag, (await fs.promises.stat(snapshotFile)).mtime.toISOString(), this.coverPath)
 
       write_log('[toomics all] 扫描完成，快照已保存')
       this.browser.clear_buffs()
@@ -277,17 +278,17 @@ export default class ToomicsAll {
    *   - 文件已存在（增量下载，避免重复写入）
    *   - buffer 不存在或体积过小（< 250 字节，可能是占位图或加载失败）
    */
-  private saveCovers(mangas: MangaInfo[]) {
+  private async saveCovers(mangas: MangaInfo[]) {
     for (const manga of mangas) {
       const id = positiveMangaId(manga.id)
       const coverPath = id && manga.cover && toomicsCoverFile(this.coverPath, this.langTag, id, manga.cover)
-      if (!coverPath || fs.existsSync(coverPath)) continue
+      if (!coverPath || await fs.promises.stat(coverPath).catch(ignoreMissingFile)) continue
 
       const buffer = this.browser.buffs[manga.cover]
       // buffer 体积 > 250 字节才视为有效图片（排除占位图/1x1 像素图）
       if (buffer && buffer.length > 250) {
-        fs.mkdirSync(path.dirname(coverPath), { recursive: true })
-        fs.writeFileSync(coverPath, buffer)
+        await fs.promises.mkdir(path.dirname(coverPath), { recursive: true })
+        await writeFileAtomically(coverPath, buffer)
       } else {
         console.error('没有找到图片', manga.cover)
       }

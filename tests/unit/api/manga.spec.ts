@@ -7,6 +7,7 @@ import {
   getMangaChapters,
   getMangaResults,
   indexMangaMetaFile,
+  recordChapterDownload,
   resolveAllowedMangaAsset,
 } from '#api/manga'
 import { getTestDataDir, getTestDataFile, resetTestDataDir } from '#tests/helpers/test_data_dir'
@@ -94,7 +95,10 @@ test.group('manga metadata api', (group) => {
     assert.equal(results.data[0].finished, true)
     assert.equal(results.data[1].name, 'Old Manga')
 
-    const chapters = await getMangaChapters(results.data[0].indexId)
+    const indexId = results.data[0].indexId
+    await recordChapterDownload(indexId, { name: 'Chapter 1', date: '2026-01-02' }, 1)
+    await recordChapterDownload(indexId, { name: 'Chapter 2', date: '2026-01-03' }, 2)
+    const chapters = await getMangaChapters(indexId)
     assert.equal(chapters.length, 2)
   })
 
@@ -129,6 +133,6 @@ test.group('manga metadata api', (group) => {
     assert.equal(manga.name, 'Legacy Manga')
     assert.equal(manga.website, 'bilibili')
     assert.equal(manga.sourcePath, path.resolve(root, 'Legacy Manga'))
-    assert.equal(resolveAllowedMangaAsset(manga.coverToken!), fs.realpathSync(coverFile))
+    assert.equal(await resolveAllowedMangaAsset(manga.coverToken!), fs.realpathSync(coverFile))
   })
 })

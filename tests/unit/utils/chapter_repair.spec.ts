@@ -3,6 +3,7 @@ import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { test } from '@japa/runner'
 import { chapterRepairStore } from '#services/chapter-repair-store'
+import { chapterStorage, storage } from '#services/storage-client'
 import {
   chapterRepairFolder,
   blockChapterRepair,
@@ -12,6 +13,7 @@ import {
   publishChapterDirectory,
 } from '#utils/chapter-repair'
 import { getTestDataRoot } from '#tests/helpers/test_data_dir'
+import { readChapterPageFiles } from '#services/chapter-page-audit'
 
 test('failed repair restores the old chapter and a successful publication clears its mark', ({
   assert,
@@ -42,6 +44,38 @@ test('failed repair restores the old chapter and a successful publication clears
     assert.deepEqual(fs.readdirSync(path.join(manga, chapterRepairFolder)), [])
   } finally {
     fs.rmSync(manga, { force: true, recursive: true })
+  }
+})
+
+test('storage worker preserves the old chapter, ZIP and repair mark after failed publication', async ({ assert }) => {
+  const manga = await fs.promises.mkdtemp(path.join(getTestDataRoot(), 'chapter-worker-'))
+  const chapter = { name: 'Chapter 1' }
+  const target = path.join(manga, chapter.name)
+  const staged = `${target}.downloading`
+  const archive = `${target}.zip`
+  const metaFile = path.join(manga, '.smanga', 'meta.json')
+  const metadata = { metaFile, chapter, key: 'name' as const }
+  try {
+    await fs.promises.mkdir(target)
+    await fs.promises.mkdir(staged)
+    await fs.promises.writeFile(path.join(target, 'old.jpg'), 'old chapter')
+    await fs.promises.writeFile(path.join(staged, '00000.jpg'), 'new page')
+    await fs.promises.writeFile(archive, 'old zip')
+    await storage('markChapterForRepair', target, 1, { location: 'download', name: path.basename(archive) })
+
+    await assert.rejects(() => chapterStorage.publish(staged, target, 1, metadata, {}), /ENOENT/)
+    assert.equal(await fs.promises.readFile(path.join(target, 'old.jpg'), 'utf8'), 'old chapter')
+    assert.equal(await fs.promises.readFile(archive, 'utf8'), 'old zip')
+    assert.isTrue(await storage('hasChapterRepair', target))
+
+    await chapterStorage.publish(staged, target, 1, {
+      ...metadata, initialMetadata: { title: 'Book', website: 'omegascans' },
+    }, {})
+    assert.equal(await fs.promises.readFile(path.join(target, '00000.jpg'), 'utf8'), 'new page')
+    assert.deepEqual((await readChapterPageFiles(archive, true)).map(({ name }) => name), ['00000.jpg'])
+    assert.isFalse(await storage('hasChapterRepair', target))
+  } finally {
+    await fs.promises.rm(manga, { recursive: true, force: true })
   }
 })
 

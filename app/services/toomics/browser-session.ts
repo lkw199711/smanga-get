@@ -1,5 +1,3 @@
-import * as fs from 'fs'
-import path from 'path'
 import puppeteer from 'rebrowser-puppeteer'
 import { delay, write_log, TaskPauseError, TaskAbortError } from '#utils/index'
 import { toomicsBrowser } from '#api/browser'
@@ -57,12 +55,7 @@ export class ToomicsBrowserSession {
 
     // 清除旧的章节缓存图片，避免磁盘累积
     const cacheDir = this.config.chapterCache
-    if (cacheDir && fs.existsSync(cacheDir)) {
-      const files = fs.readdirSync(cacheDir)
-      for (const file of files) {
-        fs.unlinkSync(path.join(cacheDir, file))
-      }
-    }
+    if (cacheDir) await toomicsBrowser.clearChapterCache(cacheDir)
 
     const page = await toomicsBrowser.new_page()
     if (!page) return false

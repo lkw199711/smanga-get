@@ -4,6 +4,8 @@ import fs from 'node:fs'
 import { get_config, get_config_path, write_log } from '#utils/index'
 import crypto from 'node:crypto'
 import path from 'node:path'
+import { ignoreMissingFile, writeFileAtomically } from '#utils/async-file'
+import { readCookieText, removeCookieFile, writeCookieFile } from '#utils/cookie-file'
 
 type BrowserOptions = {
   nouser?: boolean
@@ -129,11 +131,9 @@ function safeLog(message: string) {
 }
 
 // cookie 文件属于用户状态；文件缺失或内容损坏时按空 cookie 处理。
-function readCookieFile(cookieFile: string) {
+async function readCookieFile(cookieFile: string) {
   try {
-    if (!fs.existsSync(cookieFile)) return []
-
-    const cookieText = fs.readFileSync(cookieFile, 'utf-8').trim()
+    const cookieText = (await readCookieText(cookieFile))?.trim()
     if (!cookieText) return []
 
     const cookies = JSON.parse(cookieText)
@@ -298,7 +298,7 @@ class UseBrowser {
   async get_cookie() {
     if (!this.browser) return
 
-    let cookies = readCookieFile(this.cookieFile)
+    let cookies = await readCookieFile(this.cookieFile)
     const fallback = cookieFallbacks[this.website]
     const fallbackCookie = fallback ? process.env[fallback.env] : ''
 
@@ -322,8 +322,7 @@ class UseBrowser {
       throw new Error('Failed to read browser cookies')
     }
 
-    fs.mkdirSync(path.dirname(this.cookieFile), { recursive: true })
-    fs.writeFileSync(this.cookieFile, JSON.stringify(cookies, null, 2), 'utf-8')
+    await writeCookieFile(this.cookieFile, cookies)
     console.log('cookie updated', new Date().toLocaleString())
 
     if (countForCompletion) recordTaskCookieSave()
@@ -569,6 +568,9 @@ class UseBrowser {
 // Toomics 页面会复用大量封面/章节图片，因此在 UseBrowser 基础上增加磁盘缓存。
 class UseToomicsBrowser extends UseBrowser {
   private cacheRoot = ''
+  private cacheWrites = new Set<Promise<void>>()
+  private cacheHits = new WeakSet<puppeteer.HTTPRequest>()
+  private cacheGeneration = 0
 
   constructor() {
     super({ nouser: false, website: 'toomics' })
@@ -577,7 +579,29 @@ class UseToomicsBrowser extends UseBrowser {
   }
 
   remove_saved_cookie() {
-    fs.rmSync(this.cookieFile, { force: true })
+    return removeCookieFile(this.cookieFile)
+  }
+
+  private async flushCacheWrites() {
+    await Promise.all(this.cacheWrites)
+  }
+
+  async clearChapterCache(directory: string) {
+    this.cacheGeneration++
+    await this.flushCacheWrites()
+    const files = await fs.promises.readdir(directory).catch(ignoreMissingFile)
+    for (const file of files ?? []) {
+      await fs.promises.unlink(path.join(directory, file)).catch(ignoreMissingFile)
+    }
+  }
+
+  async close() {
+    this.cacheGeneration++
+    try {
+      await super.close()
+    } finally {
+      await this.flushCacheWrites()
+    }
   }
 
   // 优先把缓存图片直接返回给页面，未命中时再走网络请求。
@@ -586,20 +610,22 @@ class UseToomicsBrowser extends UseBrowser {
       const cacheDir = this.getCacheDir(page.url())
 
       if (cacheDir) {
-        const cachePath = getCachePathCandidates(cacheDir, request.url()).find((candidate) =>
-          fs.existsSync(candidate)
-        )
-
-        if (cachePath) {
-          const buffer = fs.readFileSync(cachePath)
-          await request
-            .respond({
+        try {
+          for (const cachePath of getCachePathCandidates(cacheDir, request.url())) {
+            const buffer = await fs.promises.readFile(cachePath).catch(ignoreMissingFile)
+            if (!buffer?.length) continue
+            this.cacheHits.add(request)
+            await request.respond({
               status: 200,
               contentType: getMimeTypeFromPath(cachePath),
               body: buffer,
             })
-            .catch(() => {})
-          return
+            return
+          }
+        } catch (error) {
+          this.cacheHits.delete(request)
+          if (request.isInterceptResolutionHandled()) return
+          console.error('Failed to read cached image:', error)
         }
       }
     }
@@ -620,20 +646,29 @@ class UseToomicsBrowser extends UseBrowser {
     const contentType = response.headers()['content-type'] ?? ''
     if (!/image/i.test(contentType) || response.request().resourceType() !== 'image') return
 
+    const generation = this.cacheGeneration
     try {
       const buffer = await response.buffer()
+      if (generation !== this.cacheGeneration) return
       const url = response.url()
       const cacheDir = this.getCacheDir(page.url())
 
-      if (cacheDir) {
-        fs.mkdirSync(cacheDir, { recursive: true })
+      this.rememberImageBuffer(url, buffer)
+
+      if (cacheDir && !this.cacheHits.has(response.request())) {
         const imageKey = createSafeDirname(url)
         const ext = getImageExtension(contentType)
         const cachePath = path.join(cacheDir, `${imageKey}${ext}`)
-        fs.writeFileSync(cachePath, buffer)
+        const write = fs.promises.mkdir(cacheDir, { recursive: true })
+          .then(() => writeFileAtomically(cachePath, buffer))
+          .catch((error) => console.error('Failed to cache image:', error))
+        this.cacheWrites.add(write)
+        try {
+          await write
+        } finally {
+          this.cacheWrites.delete(write)
+        }
       }
-
-      this.rememberImageBuffer(url, buffer)
     } catch (error) {
       console.error('Failed to cache image:', error)
     }

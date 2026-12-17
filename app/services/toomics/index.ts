@@ -21,23 +21,19 @@
 import * as fs from 'node:fs'
 import path from 'node:path'
 import { taskType } from '#type/index.js'
-import { subscribe_archive } from '#api/subsribe'
+import { storage, stopAfterChapterFailureAsync } from '#services/storage-client'
+import { pathExists } from '#utils/async-file'
 import {
-  copy_folder,
+  copyFolder,
   get_config,
   make_can_be_floder,
   write_log,
-  get_failed_chapters,
+  readFailedChapters,
   chapterDownloadSuffix,
   TaskSkipError,
 } from '#utils/index'
-import { writeChapterImageCount } from '#utils/chapter-meta'
 import {
-  blockChapterRepair,
   findChapterRepairName,
-  pendingChapterRepairs,
-  selectedChapterRepairs,
-  stopAfterChapterFailure,
 } from '#utils/chapter-repair'
 import {
   betweenChapterDelay,
@@ -54,10 +50,7 @@ import { ToomicsBrowserSession } from './browser-session.js'
 import { ToomicsMetaFetcher, type ToomicsChapter, type ToomicsMeta } from './meta-fetcher.js'
 import { ToomicsChapterDownloader, ChapterInfo } from './chapter-downloader.js'
 import {
-  hasPendingToomicsChapters,
-  hasToomicsChapterUpdate,
   resolveToomicsSite,
-  toomicsChapterExists,
 } from './local-chapters.js'
 
 /** 扩展 ChapterInfo，增加本地存在性标记 */
@@ -172,16 +165,16 @@ export default class Toomics {
   async start() {
     // 前置检查：是否有新章节需要下载
     const repairOnly = this.params.repairOnly === true
-    if (repairOnly ? selectedChapterRepairs(this.mangaPath, this.params.repairSelection).size === 0 : !this.check_update()) return
-    const initialRepairs = pendingChapterRepairs(this.mangaPath)
+    if (repairOnly ? (await storage('selectedChapterRepairs', this.mangaPath, this.params.repairSelection)).size === 0 : !(await this.check_update())) return
+    const initialRepairs = await storage('pendingChapterRepairs', this.mangaPath)
     console.log(`${this.mangaName} 正在分析`)
 
     // 跳过已完整下载的漫画
     if (
       !repairOnly &&
       this.jumpExist &&
-      fs.existsSync(this.mangaPath) &&
-      !hasPendingToomicsChapters(this.mangaPath, this.mangaCompressPath)
+      await pathExists(this.mangaPath) &&
+      !(await storage('hasPendingToomicsChapters', this.mangaPath, this.mangaCompressPath))
     ) {
       write_log(`[toomics] ${this.mangaName} 已存在，跳过`)
       return
@@ -219,8 +212,8 @@ export default class Toomics {
     const { meta, chapters, mangaName } = await metaFetcher.fetchMeta()
     if (chapters.length === 0) {
       if (repairOnly) {
-        for (const repair of selectedChapterRepairs(this.mangaPath, this.params.repairSelection)) {
-          blockChapterRepair(path.join(this.mangaPath, repair), '线上章节列表为空')
+        for (const repair of await storage('selectedChapterRepairs', this.mangaPath, this.params.repairSelection)) {
+          await storage('blockChapterRepair', path.join(this.mangaPath, repair), '线上章节列表为空')
         }
       }
       throw new TaskSkipError(`${mangaName} 线上章节列表为空，结束本次任务`)
@@ -242,10 +235,10 @@ export default class Toomics {
     this.rollPretendNum()
 
     // Step 4: 构建章节下载列表（标记已下载的章节）
-    const repairs = pendingChapterRepairs(this.mangaPath)
-    const readyRepairs = repairOnly ? selectedChapterRepairs(this.mangaPath, this.params.repairSelection) : new Set<string>()
+    const repairs = await storage('pendingChapterRepairs', this.mangaPath)
+    const readyRepairs = repairOnly ? await storage('selectedChapterRepairs', this.mangaPath, this.params.repairSelection) : new Set<string>()
     const hasRepairs = initialRepairs.size > 0 || repairs.size > 0
-    const chapterList = this.buildChapterList(repairs)
+    const chapterList = await this.buildChapterList(repairs)
 
     // Step 5: 筛选需要下载和假装下载的章节
     const pendingChapters = chapterList.filter((c) => !c.alreadyHas)
@@ -254,7 +247,7 @@ export default class Toomics {
     )
     const matched = new Set(repairChapters.map((c) => findChapterRepairName(readyRepairs, c.chapterName)))
     for (const repair of readyRepairs) {
-      if (!matched.has(repair)) blockChapterRepair(path.join(this.mangaPath, repair), '线上章节列表未找到')
+      if (!matched.has(repair)) await storage('blockChapterRepair', path.join(this.mangaPath, repair), '线上章节列表未找到')
     }
     const newChapters = repairOnly
       ? []
@@ -293,11 +286,9 @@ export default class Toomics {
       for (const chapter of chaptersToDownload) {
         let imageCount: number | undefined
         try {
-          imageCount = await this.chapterDownloader.downloadChapter(chapter, (count) => {
-            writeChapterImageCount(metaFile, chapter.metadata, 'url', count)
-          })
+          imageCount = await this.chapterDownloader.downloadChapter(chapter, { metaFile, chapter: { ...chapter.metadata }, key: 'url' })
         } catch (error) {
-          stopAfterChapterFailure(chapter.downloadPath, chapter.url, error, this.website)
+          await stopAfterChapterFailureAsync(chapter.downloadPath, chapter.url, error, this.website)
         }
         downloadedCount++
         // 逐章入库：记录本次实际下载的章节
@@ -334,7 +325,7 @@ export default class Toomics {
 
     // Step 6: 完结漫画归档订阅
     if (!repairOnly && !hasRepairs && this.meta?.finished && chaptersToDownload.length === pendingChapters.length) {
-      subscribe_archive({ website: 'toomics', id: this.mangaId, langTag: this.langTag })
+      await storage('subscribe_archive', { website: 'toomics', id: this.mangaId, langTag: this.langTag })
       write_log(`[subscribe] ${this.mangaName} 完结订阅已归档`)
     }
 
@@ -346,14 +337,14 @@ export default class Toomics {
    * 遍历所有章节，检查本地是否已存在（目录非空或 zip 文件存在），
    * 标记 alreadyHas 和 doNotDownload 字段
    */
-  private buildChapterList(repairs: Set<string>): ChapterListItem[] {
+  private async buildChapterList(repairs: Set<string>): Promise<ChapterListItem[]> {
     const chapterList: ChapterListItem[] = []
 
     for (const chapter of this.chapters) {
       const chapterName = make_can_be_floder(chapter.name)
       const chapterFolder = path.join(this.mangaPath, chapterName)
       const needsRepair = findChapterRepairName(repairs, chapterName) !== undefined
-      const alreadyHas = !needsRepair && toomicsChapterExists(this.mangaPath, this.mangaCompressPath, chapterName)
+      const alreadyHas = !needsRepair && await storage('toomicsChapterExists', this.mangaPath, this.mangaCompressPath, chapterName)
 
       chapterList.push({
         chapterName,
@@ -376,8 +367,8 @@ export default class Toomics {
    * 若本地数量 + 0.9 < 订阅数量，则认为有更新
    * （0.9 的容差用于处理章节序号从 0 或 1 开始的偏移）
    */
-  private check_update(): boolean {
-    return hasToomicsChapterUpdate(this.mangaPath, this.mangaCompressPath, this.chapterCount)
+  private async check_update(): Promise<boolean> {
+    return storage('hasToomicsChapterUpdate', this.mangaPath, this.mangaCompressPath, this.chapterCount)
   }
 
   /**
@@ -390,16 +381,16 @@ export default class Toomics {
    */
   private async compress_manga() {
     // 复制元数据到压缩目录
-    copy_folder(this.metaFolder, path.join(this.mangaCompressPath, '.smanga'))
+    await copyFolder(this.metaFolder, path.join(this.mangaCompressPath, '.smanga'))
 
     const archived = new Set(
-      fs.readdirSync(this.mangaCompressPath, { withFileTypes: true })
+      (await fs.promises.readdir(this.mangaCompressPath, { withFileTypes: true }))
         .filter((entry) => entry.isFile() && /\.zip$/i.test(entry.name))
         .map((entry) => entry.name.slice(0, -4))
     )
-    const chapters = fs.readdirSync(this.mangaPath)
-    const repairs = pendingChapterRepairs(this.mangaPath)
-    const failedChapters = get_failed_chapters() || []
+    const chapters = await fs.promises.readdir(this.mangaPath)
+    const repairs = await storage('pendingChapterRepairs', this.mangaPath)
+    const failedChapters = await readFailedChapters()
 
     for (const chapter of chapters) {
       const fullPath = path.join(this.mangaPath, chapter)
@@ -407,20 +398,20 @@ export default class Toomics {
       if (repairs.has(chapter)) continue
       if (failedChapters.includes(chapter)) continue
 
-      if (!fs.statSync(fullPath).isDirectory()) {
+      if (!(await fs.promises.stat(fullPath)).isDirectory()) {
         // 非目录文件（如封面图片）直接复制
-        fs.copyFileSync(fullPath, path.join(this.mangaCompressPath, chapter))
+        await fs.promises.copyFile(fullPath, path.join(this.mangaCompressPath, chapter))
       } else {
-        const files = fs.readdirSync(fullPath)
+        const files = await fs.promises.readdir(fullPath)
         if (files.length === 0) {
           // 空目录（下载失败的章节）→ 删除并跳过
-          fs.rmdirSync(fullPath)
+          await fs.promises.rmdir(fullPath)
           write_log(`[compress] 章节 ${chapter} 为空，跳过压缩并删除空目录`)
           continue
         }
 
         const zipPath = path.join(this.mangaCompressPath, chapter + '.zip')
-        if (archived.has(chapter) || fs.existsSync(zipPath)) continue
+        if (archived.has(chapter) || await pathExists(zipPath)) continue
         await zip_directory(fullPath, zipPath)
       }
     }

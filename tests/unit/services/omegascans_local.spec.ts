@@ -11,6 +11,8 @@ import { readChapterPageFiles } from '#services/chapter-page-audit'
 import { getCatalogManga, saveCatalogScan } from '#services/source-manga-catalog'
 import { subscribe_read, subscribe_write } from '#api/subsribe'
 import { PassThroughScheduler } from '#services/scheduler'
+import { chapterStorage } from '#services/storage-client'
+import { storageOperations } from '#services/storage-operations'
 import { omegascansBrowser } from '#api/browser'
 import {
   countLocalChapters,
@@ -57,7 +59,7 @@ test.group('OmegaScans local chapters', (group) => {
     fs.rmSync(root, { recursive: true, force: true })
   })
 
-  test('counts non-empty folders and zip files without duplicates or metadata', ({ assert }) => {
+  test('counts non-empty folders and zip files without duplicates or metadata', async ({ assert }) => {
     const downloadedChapter = path.join(mangaFolder, 'Chapter 1')
     const emptyChapter = path.join(mangaFolder, 'Chapter 2')
     fs.mkdirSync(downloadedChapter)
@@ -67,11 +69,11 @@ test.group('OmegaScans local chapters', (group) => {
     fs.writeFileSync(path.join(mangaCompressFolder, 'Chapter 2.zip'), 'zip')
     fs.writeFileSync(path.join(mangaCompressFolder, 'Chapter 2.jpg'), 'cover')
 
-    const chapters = getLocalChapterNames(mangaFolder, mangaCompressFolder)
+    const chapters = await getLocalChapterNames(mangaFolder, mangaCompressFolder)
 
     assert.deepEqual([...chapters].sort(), ['Chapter 1', 'Chapter 2'])
-    assert.equal(countLocalChapters(mangaFolder, mangaCompressFolder), 2)
-    assert.isTrue(localChapterExists(mangaFolder, mangaCompressFolder, 'Chapter 2'))
+    assert.equal(await countLocalChapters(mangaFolder, mangaCompressFolder), 2)
+    assert.isTrue(await localChapterExists(mangaFolder, mangaCompressFolder, 'Chapter 2'))
   })
 
   test('check_update skips a manga whose chapters only exist as zip files', async ({ assert }) => {
@@ -610,11 +612,13 @@ test.group('OmegaScans local chapters', (group) => {
         if (to === archive) throw new Error('ZIP is locked')
         renameSync(from, to)
       })
+      const publish = mock.method(chapterStorage, 'publish', storageOperations.publishChapter)
       try {
         await assert.rejects(async () => {
           await service.start()
         }, /ZIP is locked/)
       } finally {
+        publish.mock.restore()
         replaceZip.mock.restore()
       }
       assert.deepEqual(fs.readFileSync(archive), originalZip)

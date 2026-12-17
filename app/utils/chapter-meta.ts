@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { read_json } from '#utils/index'
+import { writeFileAtomically } from '#utils/async-file'
 
 type ChapterMetadata = {
   name: string
@@ -41,6 +42,11 @@ export function writeMangaMetadata(metaFile: string, metadata: object): void {
   const temporaryPath = `${metaFile}.${process.pid}.tmp`
   fs.writeFileSync(temporaryPath, JSON.stringify(metadata, null, 2), 'utf-8')
   fs.renameSync(temporaryPath, metaFile)
+}
+
+export async function saveMangaMetadata(metaFile: string, metadata: object) {
+  await fs.promises.mkdir(path.dirname(metaFile), { recursive: true })
+  await writeFileAtomically(metaFile, JSON.stringify(metadata, null, 2))
 }
 
 /** 逐章保存页数，保留已有章节和该章的其他字段。 */

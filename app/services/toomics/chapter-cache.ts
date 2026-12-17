@@ -1,7 +1,10 @@
-import fs from 'node:fs'
+import { promises as fs } from 'node:fs'
 import path from 'node:path'
 import { chapterDownloadSuffix, write_log } from '#utils/index'
+import { ignoreMissingFile } from '#utils/async-file'
 import { publishChapterWithArchives } from '../chapter-archive-repair.js'
+import { chapterStorage, storage } from '#services/storage-client'
+import type { ChapterImageCountUpdate } from '#services/storage-operations'
 import { minimumPageSize } from '../chapter-page-audit.js'
 
 export { minimumPageSize } from '../chapter-page-audit.js'
@@ -30,16 +33,16 @@ export class ToomicsChapterCache {
     this.folder = `${chapterPath}${chapterDownloadSuffix}`
     this.imagesFolder = path.join(this.folder, 'images')
     this.manifestPath = path.join(this.folder, 'image-urls.json')
-    fs.mkdirSync(this.folder, { recursive: true })
   }
 
-  hasSavedImages(): boolean {
-    return fs.existsSync(this.imagesFolder) && fs.readdirSync(this.imagesFolder).length > 0
+  async hasSavedImages(): Promise<boolean> {
+    const files = await fs.readdir(this.imagesFolder).catch(ignoreMissingFile)
+    return Boolean(files?.length)
   }
 
-  prepare(urls: string[]): void {
+  async prepare(urls: string[]): Promise<void> {
     const imageKeys = urls.map(getImageKey)
-    const previous = this.readManifest()
+    const previous = await this.readManifest()
     if (
       previous?.chapterUrl === this.chapterUrl &&
       previous.imageKeys.length === imageKeys.length
@@ -48,38 +51,40 @@ export class ToomicsChapterCache {
         const previousKey = previous.imageKeys[index]
         if (!imageKeys[index]) imageKeys[index] = previousKey
         if (imageKeys[index] !== previousKey) {
-          fs.rmSync(this.imagePath(index), { force: true })
+          await fs.rm(this.imagePath(index), { force: true })
         }
       }
     } else {
-      fs.rmSync(this.imagesFolder, { recursive: true, force: true })
+      await fs.rm(this.imagesFolder, { recursive: true, force: true })
     }
 
-    fs.mkdirSync(this.imagesFolder, { recursive: true })
+    await fs.mkdir(this.imagesFolder, { recursive: true })
     const manifest: ImageManifest = { chapterUrl: this.chapterUrl, imageKeys }
     const temporaryPath = `${this.manifestPath}.part`
-    fs.writeFileSync(temporaryPath, JSON.stringify(manifest))
-    fs.renameSync(temporaryPath, this.manifestPath)
+    await fs.writeFile(temporaryPath, JSON.stringify(manifest))
+    await fs.rename(temporaryPath, this.manifestPath)
   }
 
-  hasImage(index: number): boolean {
-    const file = fs.statSync(this.imagePath(index), { throwIfNoEntry: false })
+  async hasImage(index: number): Promise<boolean> {
+    const file = await fs.stat(this.imagePath(index)).catch(ignoreMissingFile)
     return Boolean(file?.isFile() && file.size >= minimumPageSize)
   }
 
-  saveImage(index: number, buffer: Buffer): void {
+  async saveImage(index: number, buffer: Buffer): Promise<void> {
     const temporaryPath = path.join(this.folder, `${index}.part`)
-    fs.writeFileSync(temporaryPath, buffer)
-    fs.renameSync(temporaryPath, this.imagePath(index))
+    await fs.writeFile(temporaryPath, buffer)
+    await fs.rename(temporaryPath, this.imagePath(index))
   }
 
-  async publish(imageCount: number, beforePublish?: () => void, archiveRoot?: string): Promise<void> {
-    await publishChapterWithArchives(this.imagesFolder, this.chapterPath, imageCount, beforePublish, {
-      archiveRoot,
-      numbered: true,
-    })
+  async publish(imageCount: number, metadata?: ChapterImageCountUpdate | (() => void), archiveRoot?: string): Promise<void> {
+    const options = { archiveRoot, numbered: true }
+    if (typeof metadata === 'function') {
+      await publishChapterWithArchives(this.imagesFolder, this.chapterPath, imageCount, metadata, options)
+    } else {
+      await chapterStorage.publish(this.imagesFolder, this.chapterPath, imageCount, metadata, options)
+    }
     try {
-      fs.rmSync(this.folder, { recursive: true, force: true })
+      await fs.rm(this.folder, { recursive: true, force: true })
     } catch (error) {
       write_log(`[chapter download] 临时目录清理失败 ${this.folder}: ${error}`)
     }
@@ -89,9 +94,9 @@ export class ToomicsChapterCache {
     return path.join(this.imagesFolder, `${index.toString().padStart(5, '0')}.jpg`)
   }
 
-  private readManifest(): ImageManifest | null {
-    if (!fs.existsSync(this.manifestPath)) return null
-    const raw = fs.readFileSync(this.manifestPath, 'utf-8')
+  private async readManifest(): Promise<ImageManifest | null> {
+    const raw = await fs.readFile(this.manifestPath, 'utf-8').catch(ignoreMissingFile)
+    if (raw === undefined) return null
     try {
       const manifest = JSON.parse(raw) as ImageManifest | null
       if (

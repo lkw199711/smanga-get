@@ -12,30 +12,26 @@
 
 import * as fs from 'fs'
 import { taskType } from '#type/index.js'
-import { subscribe_archive } from '#api/subsribe'
+import { chapterStorage, storage, stopAfterChapterFailureAsync } from '#services/storage-client'
 import path from 'path'
 import {
-  copy_folder,
+  copyFolder,
   get_config,
   write_log,
   make_can_be_floder,
   TaskPauseError,
 } from '#utils/index'
-import { writeChapterImageCount, writeMangaMetadata } from '#utils/chapter-meta'
+import { saveMangaMetadata } from '#utils/chapter-meta'
 import {
   ChapterSourceError,
   ChapterUnavailableError,
-  blockChapterRepair,
   findChapterRepairName,
   isUnavailableChapterStatus,
-  pendingChapterRepairs,
-  selectedChapterRepairs,
-  stopAfterChapterFailure,
 } from '#utils/chapter-repair'
-import { publishChapterWithArchives } from './chapter-archive-repair.js'
 import { minimumPageSize, readChapterPageFiles } from './chapter-page-audit.js'
 import { tryIndexMangaMetaFile } from '#api/manga'
 import { gentlemanBrowser } from '#api/browser'
+import { ignoreMissingFile, pathExists, writeFileAtomically } from '#utils/async-file'
 import {
   probeGentlemanAccess,
   recordGentlemanChapterDownloads,
@@ -43,9 +39,6 @@ import {
 } from '#services/gentleman-auth'
 import {
   isGentlemanNamedCover,
-  organizeGentlemanImages,
-  projectGentlemanRepairPages,
-  readGentlemanMetadata,
   readGentlemanCoverJpeg,
 } from '#services/gentleman-organize'
 
@@ -124,10 +117,6 @@ export default class Gentleman {
     // 初始化漫画下载目录，不存在则自动创建
     this.mangaPath = path.join(this.downloadPath, this.mangaName)
 
-    if (!fs.existsSync(this.mangaPath)) {
-      fs.mkdirSync(this.mangaPath, { recursive: true })
-    }
-
     // .smanga 目录存放封面等元数据，供前端展示使用
     this.metaPath = path.join(this.mangaPath, '.smanga')
     this.organizeMetaPath = path.join(this.organizePath, this.mangaName, '.smanga')
@@ -136,14 +125,14 @@ export default class Gentleman {
   }
 
   /** 检查章节目录是否存在，兼容带/不带空格的两种命名 */
-  private chapterExists(chapterName: string): boolean {
+  private async chapterExists(chapterName: string): Promise<boolean> {
     const chapterPath = path.join(this.mangaPath, chapterName)
-    if (fs.existsSync(chapterPath) && fs.readdirSync(chapterPath).length > 0) return true
+    if (((await fs.promises.readdir(chapterPath).catch(ignoreMissingFile))?.length ?? 0) > 0) return true
     // 兼容旧数据：已存储的目录可能不带空格，去掉空格再找一遍
     const noSpaceName = chapterName.replace(/\s+/g, '')
     if (noSpaceName !== chapterName) {
       const noSpacePath = path.join(this.mangaPath, noSpaceName)
-      if (fs.existsSync(noSpacePath) && fs.readdirSync(noSpacePath).length > 0) return true
+      if (((await fs.promises.readdir(noSpacePath).catch(ignoreMissingFile))?.length ?? 0) > 0) return true
     }
     return false
   }
@@ -159,10 +148,11 @@ export default class Gentleman {
    * 流程：初始化浏览器 → 解析章节列表 → 逐章下载图片 → 整理元数据 → 归档文件 → 处理完结订阅
    */
   async start() {
+    await fs.promises.mkdir(this.mangaPath, { recursive: true })
     write_log(`[gentleman] ${this.mangaName} 正在分析`)
-    const repairs = pendingChapterRepairs(this.mangaPath)
+    const repairs = await storage('pendingChapterRepairs', this.mangaPath)
     const repairOnly = this.params.repairOnly === true
-    const readyRepairs = repairOnly ? selectedChapterRepairs(this.mangaPath, this.params.repairSelection) : new Set<string>()
+    const readyRepairs = repairOnly ? await storage('selectedChapterRepairs', this.mangaPath, this.params.repairSelection) : new Set<string>()
     if (repairOnly && readyRepairs.size === 0) return
     const savedChapters = repairOnly && !this.mangaUrl ? this.params.repairChapters ?? [] : []
 
@@ -202,14 +192,16 @@ export default class Gentleman {
     const matched = new Set(repairChapters.map((item) => this.repairName(item.name, readyRepairs)))
     for (const repair of readyRepairs) {
       if (matched.has(repair)) continue
-      if (this.mangaUrl) blockChapterRepair(path.join(this.mangaPath, repair), '线上章节列表未找到')
+      if (this.mangaUrl) await storage('blockChapterRepair', path.join(this.mangaPath, repair), '线上章节列表未找到')
       else write_log(`[gentleman] ${this.mangaName} ${repair} 缺少章节链接，保留修复标记`)
     }
-    const newChapters = repairOnly
-      ? []
-      : this.limitChaptersToDownload(
-          this.chapters.filter((item) => !isRepair(item) && !this.chapterExists(item.name))
-        )
+    const undownloaded: ChapterInfo[] = []
+    if (!repairOnly) {
+      for (const item of this.chapters) {
+        if (!isRepair(item) && !(await this.chapterExists(item.name))) undownloaded.push(item)
+      }
+    }
+    const newChapters = this.limitChaptersToDownload(undownloaded)
     write_log(
       `[gentleman] ${this.mangaName} 待下载 ${newChapters.length} 个，待修复 ${repairChapters.length} 个`
     )
@@ -230,7 +222,7 @@ export default class Gentleman {
       try {
         await this.download_chapter_images(item, repairName)
       } catch (error) {
-        stopAfterChapterFailure(path.join(this.mangaPath, repairName ?? item.name), item.url, error, 'gentleman')
+        await stopAfterChapterFailureAsync(path.join(this.mangaPath, repairName ?? item.name), item.url, error, 'gentleman')
       }
       downloadedCount++
       this.onProgress?.report(`${item.name} 下载完成`)
@@ -258,7 +250,7 @@ export default class Gentleman {
     }
 
     // 若上次已经写盘但整理或索引中断，重跑时复用已有元数据补索引。
-    if (fs.existsSync(metaFile)) {
+    if (await pathExists(metaFile)) {
       await tryIndexMangaMetaFile(metaFile, {
         website: this.website,
         source: 'download',
@@ -270,7 +262,7 @@ export default class Gentleman {
 
     // Step 7: 若漫画已完结，从订阅列表中移除（避免重复拉取）
     if (!repairOnly && repairs.size === 0 && this.mangaStatus === 'finished') {
-      subscribe_archive({ website: this.website, id: this.mangaId, name: this.params.name, url: this.params.url })
+      await storage('subscribe_archive', { website: this.website, id: this.mangaId, name: this.params.name, url: this.params.url })
       write_log(`[subscribe]${this.mangaName} 完结订阅已归档`)
     }
   }
@@ -306,16 +298,6 @@ export default class Gentleman {
     throw new Error(`Gentleman 登录检查失败: ${result.reason}`)
   }
 
-  private write_meta(chapter: ChapterInfo, imageCount: number): void {
-    writeChapterImageCount(
-      path.join(this.metaPath, 'meta.json'),
-      { name: chapter.name, url: chapter.url, imageNum: chapter.imageNum },
-      'name',
-      imageCount,
-      { title: this.mangaName, website: this.website, id: this.mangaId, url: this.mangaUrl || undefined }
-    )
-  }
-
   /** 按配置限制本次下载的章节数量，主要用于真实站点 E2E 测试控制成本 */
   private limitChaptersToDownload(chapters: ChapterInfo[]) {
     if (!Number.isFinite(this.downloadChapterLimit) || this.downloadChapterLimit <= 0) {
@@ -335,7 +317,8 @@ export default class Gentleman {
    *
    * 提前终止优化：当页面末尾章节的本地目录已存在时，认为旧章节无需再加载，停止翻页
    */
-  async get_chapters(repairs = pendingChapterRepairs(this.mangaPath)): Promise<ChapterInfo[]> {
+  async get_chapters(repairs?: Set<string>): Promise<ChapterInfo[]> {
+    repairs ??= await storage('pendingChapterRepairs', this.mangaPath)
     // 加载第一页，解析章节列表和分页链接
     const firstPageHtml = await this.get_browser_html(this.mangaUrl)
     // 提取分页导航区域的 HTML 片段（位于 class="thispage" 的 div 内）
@@ -359,7 +342,7 @@ export default class Gentleman {
       // 提前终止：当前页最后一个章节已下载，说明后续页都是旧数据，无需继续加载
       // 手动下载时不提前终止，确保加载全部页面（防止漏掉中间被删又重下的老章节）
       const lastChapter = this.chapters[this.chapters.length - 1]
-      if (!repairs.size && !this.params.manual && lastChapter && this.chapterExists(lastChapter.name)) {
+      if (!repairs.size && !this.params.manual && lastChapter && await this.chapterExists(lastChapter.name)) {
         break
       }
       // 过滤掉过短的无效链接（如 "#" 等干扰项）
@@ -535,10 +518,10 @@ export default class Gentleman {
    * 开启文件整理时，元数据在整理图片时同步至归档路径
    */
   async organize_meta_1() {
-    if (!fs.existsSync(this.metaPath)) fs.mkdirSync(this.metaPath, { recursive: true })
+    await fs.promises.mkdir(this.metaPath, { recursive: true })
 
     const covers: string[] = []
-    for (const chapter of fs.readdirSync(this.mangaPath, { withFileTypes: true })) {
+    for (const chapter of await fs.promises.readdir(this.mangaPath, { withFileTypes: true })) {
       if (
         !chapter.isDirectory() ||
         chapter.name.startsWith('.') ||
@@ -547,7 +530,7 @@ export default class Gentleman {
         continue
       }
       const chapterPath = path.join(this.mangaPath, chapter.name)
-      for (const file of fs.readdirSync(chapterPath, { withFileTypes: true })) {
+      for (const file of await fs.promises.readdir(chapterPath, { withFileTypes: true })) {
         if (file.isFile() && isGentlemanNamedCover(file.name)) {
           covers.push(path.join(chapterPath, file.name))
         }
@@ -558,27 +541,27 @@ export default class Gentleman {
     if (!latestCover) return
     const jpeg = await readGentlemanCoverJpeg(latestCover)
     if (!jpeg) return
-    fs.writeFileSync(path.join(this.metaPath, 'cover.jpg'), jpeg)
+    await fs.promises.writeFile(path.join(this.metaPath, 'cover.jpg'), jpeg)
     if (!this.config.organize) {
       const sourceMeta = path.join(this.metaPath, 'meta.json')
       const archiveMeta = path.join(this.organizeMetaPath, 'meta.json')
-      const previous = readGentlemanMetadata(archiveMeta)
+      const previous = await storage('readGentlemanMetadata', archiveMeta)
       if (Array.isArray(previous?.archiveChapters)) {
-        const metadata = readGentlemanMetadata(sourceMeta)
+        const metadata = await storage('readGentlemanMetadata', sourceMeta)
         await fs.promises.cp(this.metaPath, this.organizeMetaPath, {
           recursive: true,
           filter: (source) => source !== sourceMeta,
         })
-        if (metadata) writeMangaMetadata(archiveMeta, { ...metadata, archiveChapters: previous.archiveChapters })
+        if (metadata) await saveMangaMetadata(archiveMeta, { ...metadata, archiveChapters: previous.archiveChapters })
       } else {
-        copy_folder(this.metaPath, this.organizeMetaPath)
+        await copyFolder(this.metaPath, this.organizeMetaPath)
       }
     }
   }
 
   /** 将已下载的图片复制到整理目录，保留已有的归档文件。 */
   async organize_files() {
-    await organizeGentlemanImages(this.mangaPath, this.organizePath)
+    await await storage('organizeGentlemanImages', this.mangaPath, this.organizePath)
   }
 
   /** 将站点中的相对地址、协议相对地址统一转换为完整 HTTPS URL。 */
@@ -613,25 +596,28 @@ export default class Gentleman {
   }
 
   /** 读取已完成的章节分页；只接受从第一页开始连续、URL 能首尾衔接的记录。 */
-  private read_chapter_page_progress(progressPath: string, chapterUrl: string) {
+  private async read_chapter_page_progress(progressPath: string, chapterUrl: string) {
     const visitedPages = new Set<string>()
     const visitedViews = new Set<string>()
     const viewUrls: string[] = []
     let currentUrl = chapterUrl
     let pageNumber = 0
 
-    if (!fs.existsSync(progressPath)) {
+    const content = await fs.promises.readFile(progressPath, 'utf-8').catch(ignoreMissingFile)
+    if (!content) {
       return { visitedPages, visitedViews, viewUrls, currentUrl, pageNumber }
     }
 
-    const lines = fs.readFileSync(progressPath, 'utf-8').split(/\r?\n/)
-    for (const line of lines) {
+    const completeLines: string[] = []
+    let damagedTail = false
+    for (const line of content.split(/\r?\n/)) {
       if (!line.trim()) continue
 
       let record: ChapterPageProgress
       try {
         record = JSON.parse(line) as ChapterPageProgress
       } catch {
+        damagedTail = true
         break
       }
 
@@ -640,9 +626,11 @@ export default class Gentleman {
         record.pageUrl !== currentUrl ||
         !Array.isArray(record.viewUrls)
       ) {
+        damagedTail = true
         break
       }
 
+      completeLines.push(line)
       visitedPages.add(record.pageUrl)
       for (const viewUrl of record.viewUrls) {
         if (!viewUrl || visitedViews.has(viewUrl)) continue
@@ -655,12 +643,17 @@ export default class Gentleman {
       if (!currentUrl) break
     }
 
+    // 清除中断时留下的半行，保证后续新追加的检查点能被下次续传读取。
+    if (damagedTail || !content.endsWith('\n')) {
+      const validContent = completeLines.map((line) => `${line}\n`).join('')
+      await writeFileAtomically(progressPath, validContent)
+    }
     return { visitedPages, visitedViews, viewUrls, currentUrl, pageNumber }
   }
 
   /** 每成功解析一页就追加检查点，进程重启后可以直接从下一页继续。 */
   private append_chapter_page_progress(progressPath: string, record: ChapterPageProgress) {
-    fs.appendFileSync(progressPath, `${JSON.stringify(record)}\n`, 'utf-8')
+    return fs.promises.appendFile(progressPath, `${JSON.stringify(record)}\n`, 'utf-8')
   }
 
   private is_browser_navigation_error(error: unknown) {
@@ -738,7 +731,7 @@ export default class Gentleman {
     chapter: ChapterInfo,
     pageProgressPath: string
   ): Promise<string[]> {
-    let progress = this.read_chapter_page_progress(pageProgressPath, chapter.url)
+    let progress = await this.read_chapter_page_progress(pageProgressPath, chapter.url)
     if (!progress.currentUrl && progress.pageNumber > 0) {
       if (!chapter.imageNum || progress.viewUrls.length === chapter.imageNum) {
         write_log(
@@ -750,8 +743,8 @@ export default class Gentleman {
       write_log(
         `[gentleman] ${chapter.name} 分页记录数量已变化 (${progress.viewUrls.length}/${chapter.imageNum})，从第一页重新读取`
       )
-      fs.rmSync(pageProgressPath, { force: true })
-      progress = this.read_chapter_page_progress(pageProgressPath, chapter.url)
+      await fs.promises.rm(pageProgressPath, { force: true })
+      progress = await this.read_chapter_page_progress(pageProgressPath, chapter.url)
     } else if (progress.pageNumber > 0) {
       write_log(
         `[gentleman] ${chapter.name} 从第${progress.pageNumber + 1}页继续，已记录 ${progress.viewUrls.length} 张`
@@ -822,7 +815,7 @@ export default class Gentleman {
         const nextPageUrl = nextPage ? this.absolute_url(nextPage, currentUrl) : ''
         const completedPageNumber = pageNumber + 1
 
-        this.append_chapter_page_progress(pageProgressPath, {
+        await this.append_chapter_page_progress(pageProgressPath, {
           pageNumber: completedPageNumber,
           pageUrl: currentUrl,
           viewUrls: pageViewUrls,
@@ -944,12 +937,13 @@ export default class Gentleman {
   /**
    * 读取可恢复的逐图下载记录。损坏的末行会被忽略，已不存在的图片文件会重新下载。
    */
-  private read_chapter_progress(progressPath: string, downloadPath: string) {
+  private async read_chapter_progress(progressPath: string, downloadPath: string) {
     const completed = new Map<string, ChapterDownloadProgress>()
-    if (!fs.existsSync(progressPath)) return completed
+    const content = await fs.promises.readFile(progressPath, 'utf-8').catch(ignoreMissingFile)
+    if (!content) return completed
 
-    const lines = fs.readFileSync(progressPath, 'utf-8').split(/\r?\n/)
-    for (const line of lines) {
+    if (!content.endsWith('\n')) await fs.promises.appendFile(progressPath, '\n', 'utf-8')
+    for (const line of content.split(/\r?\n/)) {
       if (!line.trim()) continue
 
       try {
@@ -958,7 +952,7 @@ export default class Gentleman {
 
         const imagePath = path.join(downloadPath, record.fileName)
         const minimumBytes = isGentlemanNamedCover(record.fileName) ? 1 : minimumPageSize
-        const file = fs.statSync(imagePath, { throwIfNoEntry: false })
+        const file = await fs.promises.stat(imagePath).catch(ignoreMissingFile)
         if (!file?.isFile() || file.size < minimumBytes) continue
         completed.set(record.viewUrl, record)
       } catch {
@@ -971,7 +965,7 @@ export default class Gentleman {
 
   /** 追加一条进度记录；每张图独立落盘，避免为超大章节反复重写完整清单。 */
   private append_chapter_progress(progressPath: string, record: ChapterDownloadProgress) {
-    fs.appendFileSync(progressPath, `${JSON.stringify(record)}\n`, 'utf-8')
+    return fs.promises.appendFile(progressPath, `${JSON.stringify(record)}\n`, 'utf-8')
   }
 
   /** 文件名冲突时增加稳定的顺序前缀，避免合并章节的同名图片互相覆盖。 */
@@ -1005,7 +999,7 @@ export default class Gentleman {
     const downloadingPath = `${chapterPath}.downloading`
     const progressPath = path.join(downloadingPath, chapterProgressFileName)
     const pageProgressPath = path.join(downloadingPath, chapterPageProgressFileName)
-    fs.mkdirSync(downloadingPath, { recursive: true })
+    await fs.promises.mkdir(downloadingPath, { recursive: true })
 
     const viewUrls = await this.get_chapter_view_urls(item, pageProgressPath)
     const expectedCount = item.imageNum || viewUrls.length
@@ -1017,7 +1011,7 @@ export default class Gentleman {
 
     if (viewUrls.length === 0) throw new ChapterSourceError(`${item.name} 未找到图片详情页链接`)
 
-    const completed = this.read_chapter_progress(progressPath, downloadingPath)
+    const completed = await this.read_chapter_progress(progressPath, downloadingPath)
     const usedFileNames = new Map<string, string>()
     for (const record of completed.values()) usedFileNames.set(record.fileName, record.viewUrl)
 
@@ -1114,10 +1108,10 @@ export default class Gentleman {
         const minimumBytes = isGentlemanNamedCover(fileName) ? 1 : minimumPageSize
         const downloaded = await this.get_detail_image_buffer(page, item, viewUrl, imageUrl, minimumBytes)
         const filePath = path.join(downloadingPath, fileName)
-        fs.writeFileSync(filePath, downloaded.buffer)
+        await writeFileAtomically(filePath, downloaded.buffer)
 
         const record = { viewUrl, imageUrl: downloaded.imageUrl, fileName }
-        this.append_chapter_progress(progressPath, record)
+        await this.append_chapter_progress(progressPath, record)
         completed.set(viewUrl, record)
         usedFileNames.set(fileName, viewUrl)
         item.images.push(record.imageUrl)
@@ -1138,23 +1132,18 @@ export default class Gentleman {
     if (repairName) {
       const currentNames = new Set(viewUrls.map((viewUrl) => completed.get(viewUrl)?.fileName))
       for (const { name } of await readChapterPageFiles(downloadingPath, false)) {
-        if (!currentNames.has(name)) fs.unlinkSync(path.join(downloadingPath, name))
+        if (!currentNames.has(name)) await fs.promises.unlink(path.join(downloadingPath, name))
       }
     }
 
-    await publishChapterWithArchives(
-      downloadingPath,
-      chapterPath,
-      expectedCount,
-      () => this.write_meta(repairName ? { ...item, name: repairName } : item, expectedCount),
-      {
-        archiveRoot: this.config.compressPath,
-        organizedRoot: this.organizePath,
-        project: (archive) => projectGentlemanRepairPages(downloadingPath, chapterPath, archive),
-      }
-    )
-    fs.rmSync(path.join(chapterPath, chapterProgressFileName), { force: true })
-    fs.rmSync(path.join(chapterPath, chapterPageProgressFileName), { force: true })
+    await chapterStorage.publish(downloadingPath, chapterPath, expectedCount, {
+      metaFile: path.join(this.metaPath, 'meta.json'),
+      chapter: { name: repairName ?? item.name, url: item.url, imageNum: item.imageNum },
+      key: 'name',
+      initialMetadata: { title: this.mangaName, website: this.website, id: this.mangaId, url: this.mangaUrl || undefined },
+    }, { archiveRoot: this.config.compressPath, organizedRoot: this.organizePath, gentleman: true })
+    await fs.promises.rm(path.join(chapterPath, chapterProgressFileName), { force: true })
+    await fs.promises.rm(path.join(chapterPath, chapterPageProgressFileName), { force: true })
     write_log(
       `[gentleman] ${item.name} 下载完成: ${successCount}/${viewUrls.length} 张成功，原图均已流式写盘`
     )

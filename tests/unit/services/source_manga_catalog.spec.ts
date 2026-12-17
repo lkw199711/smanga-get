@@ -42,14 +42,14 @@ test('Toomics legacy snapshots keep language variants and subsequent scans merge
   }
 })
 
-test('Toomics stores a scan before queuing the download for its language', ({ assert }) => {
+test('Toomics stores a scan before queuing the download for its language', async ({ assert }) => {
   const id = 90000112
   const add = mock.method(mangaTask, 'add', (task: { langTag?: string }) => {
     assert.equal(task.langTag, 'en')
     assert.equal(getCatalogManga('toomics', id, 'en')?.name, 'English')
   })
   try {
-    publishToomicsScan([{ website: 'toomics', id, name: 'English' }], 'en', new Date().toISOString())
+    await publishToomicsScan([{ website: 'toomics', id, name: 'English' }], 'en', new Date().toISOString())
     assert.equal(add.mock.callCount(), 1)
   } finally {
     add.mock.restore()

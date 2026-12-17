@@ -9,6 +9,7 @@ import {
   type RepairArchive,
 } from '#utils/chapter-repair'
 import { write_log } from '#utils/index'
+import { ignoreMissingFile } from '#utils/async-file'
 import { zip_directory, zipFiles } from '#utils/zip'
 import {
   checkNumberedPageFiles,
@@ -28,7 +29,7 @@ export async function publishChapterWithArchives(
     archiveRoot?: string
     organizedRoot?: string
     numbered?: boolean
-    project?: (archive: RepairArchive) => Map<string, string>
+    project?: (archive: RepairArchive) => Map<string, string> | Promise<Map<string, string>>
   }
 ) {
   const checkImageSize = chapterRepairChecksImageSize(chapterPath)
@@ -57,10 +58,10 @@ export async function publishChapterWithArchives(
   try {
     for (const item of replacements) {
       const { archive, target, temporary } = item
-      const original = fs.lstatSync(target, { throwIfNoEntry: false })
+      const original = await fs.promises.lstat(target).catch(ignoreMissingFile)
       if (original && !original.isFile()) throw new Error(`原 ZIP 不是普通文件: ${target}`)
-      fs.mkdirSync(path.dirname(target), { recursive: true })
-      const pages = archive.projection && options?.project?.(archive)
+      await fs.promises.mkdir(path.dirname(target), { recursive: true })
+      const pages = archive.projection && await options?.project?.(archive)
       if (archive.projection && !pages?.size) throw new Error(`无法恢复整理后的 ZIP: ${target}`)
       if (pages) await zipFiles(pages, temporary)
       else if (options?.numbered) await zip_directory(staged, temporary)
@@ -97,7 +98,7 @@ export async function publishChapterWithArchives(
           }
         }
         item.backup = `${temporary}.previous`
-        fs.copyFileSync(target, item.backup, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
+        await fs.promises.copyFile(target, item.backup, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE)
       }
     }
 
@@ -123,7 +124,7 @@ export async function publishChapterWithArchives(
     for (const { temporary, backup } of replacements) {
       for (const file of [temporary, backup].filter(Boolean)) {
         try {
-          fs.rmSync(file, { force: true })
+          await fs.promises.rm(file, { force: true })
         } catch (error) {
           write_log(`[chapter repair] 无法清理临时 ZIP ${file}: ${error}`)
         }

@@ -11,8 +11,9 @@ import {
   parseEncodedImageName,
   resolveOutputMangaIdentity,
 } from '../utils/manga-image-names.mjs'
-import { read_json, write_log } from '#utils/index'
-import { writeMangaMetadata } from '#utils/chapter-meta'
+import { write_log } from '#utils/index'
+import { saveMangaMetadata } from '#utils/chapter-meta'
+import { ignoreMissingFile, pathExists } from '#utils/async-file'
 import { pendingChapterRepairs, type RepairArchive } from '#utils/chapter-repair'
 import {
   isGentlemanNamedCover,
@@ -34,9 +35,8 @@ function compareNames(left: string, right: string): number {
   return left.localeCompare(right, 'en', { numeric: true }) || left.localeCompare(right, 'en')
 }
 
-function readSource(directory: string, isRoot: boolean, name = path.basename(directory)) {
-  const imageFiles = fs
-    .readdirSync(directory, { withFileTypes: true })
+async function readSource(directory: string, isRoot: boolean, name = path.basename(directory)) {
+  const imageFiles = (await fs.promises.readdir(directory, { withFileTypes: true }))
     .filter((entry) => entry.isFile() && isImageFile(entry.name))
     .map(({ name }) => path.parse(name))
     .sort((left, right) => compareNames(left.base, right.base))
@@ -95,10 +95,10 @@ export async function readGentlemanCoverJpeg(source: string): Promise<Buffer | n
   }
 }
 
-function writeMissingCover(target: string, cover: Buffer) {
-  fs.mkdirSync(path.dirname(target), { recursive: true })
+async function writeMissingCover(target: string, cover: Buffer) {
+  await fs.promises.mkdir(path.dirname(target), { recursive: true })
   try {
-    fs.writeFileSync(target, cover, { flag: 'wx' })
+    await fs.promises.writeFile(target, cover, { flag: 'wx' })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
   }
@@ -115,10 +115,10 @@ async function archiveCovers(
   if (namedCover) {
     const jpeg = await readGentlemanCoverJpeg(namedCover)
     if (jpeg) {
-      writeMissingCover(mainCover, jpeg)
-      for (const entry of fs.readdirSync(archive, { withFileTypes: true })) {
+      await writeMissingCover(mainCover, jpeg)
+      for (const entry of await fs.promises.readdir(archive, { withFileTypes: true })) {
         if (entry.isDirectory() && /^\d+(?:-\d+)?$/.test(entry.name)) {
-          writeMissingCover(path.join(archive, `${entry.name}.jpg`), jpeg)
+          await writeMissingCover(path.join(archive, `${entry.name}.jpg`), jpeg)
         }
       }
     }
@@ -126,11 +126,9 @@ async function archiveCovers(
 
   if (specialCovers.length > 0) {
     const existing = new Map<string, Buffer>()
-    if (fs.existsSync(meta)) {
-      for (const entry of fs.readdirSync(meta, { withFileTypes: true })) {
-        if (entry.isFile() && /^cover\d*\.jpg$/i.test(entry.name)) {
-          existing.set(entry.name.toLowerCase(), fs.readFileSync(path.join(meta, entry.name)))
-        }
+    for (const entry of await fs.promises.readdir(meta, { withFileTypes: true }).catch(ignoreMissingFile) ?? []) {
+      if (entry.isFile() && /^cover\d*\.jpg$/i.test(entry.name)) {
+        existing.set(entry.name.toLowerCase(), await fs.promises.readFile(path.join(meta, entry.name)))
       }
     }
 
@@ -143,35 +141,34 @@ async function archiveCovers(
         name = number === 1 ? 'cover.jpg' : `cover${number}.jpg`
         number++
       } while (existing.has(name))
-      writeMissingCover(path.join(meta, name), jpeg)
+      await writeMissingCover(path.join(meta, name), jpeg)
       existing.set(name, jpeg)
     }
   }
 
-  if (fs.existsSync(mainCover)) return
+  if (await pathExists(mainCover)) return
   const chapters = [...pagesByChapter.keys()].sort(compareNames)
   const firstChapter = chapters.find((chapter) => Number.parseInt(chapter, 10) > 0) ?? chapters[0]
   const pages = pagesByChapter.get(firstChapter)?.sort(compareNames) ?? []
   for (const page of pages) {
     const jpeg = await readGentlemanCoverJpeg(path.join(archive, firstChapter, page))
     if (jpeg) {
-      writeMissingCover(mainCover, jpeg)
+      await writeMissingCover(mainCover, jpeg)
       break
     }
   }
 }
 
-function groupArchiveSources(mangaDir: string) {
-  const sources = [readSource(mangaDir, true)]
+async function groupArchiveSources(mangaDir: string) {
+  const sources = [await readSource(mangaDir, true)]
   const repairs = pendingChapterRepairs(mangaDir)
-  const entries = fs
-    .readdirSync(mangaDir, { withFileTypes: true })
+  const entries = (await fs.promises.readdir(mangaDir, { withFileTypes: true }))
     .sort((left, right) => compareNames(left.name, right.name))
   for (const entry of entries) {
     if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name.endsWith('.downloading'))
       continue
     if (repairs.has(entry.name)) continue
-    sources.push(readSource(path.join(mangaDir, entry.name), false))
+    sources.push(await readSource(path.join(mangaDir, entry.name), false))
   }
 
   const archives = new Map<string, typeof sources>()
@@ -185,7 +182,7 @@ function groupArchiveSources(mangaDir: string) {
   return archives
 }
 
-type ArchiveSource = ReturnType<typeof readSource>
+type ArchiveSource = Awaited<ReturnType<typeof readSource>>
 
 function getChapterMaps(archiveSources: ArchiveSource[]) {
   // 同一版本的来源可能分别存放不同分部，需一起计算话号偏移。
@@ -250,9 +247,9 @@ function projectVerifiedPages(
 }
 
 /** 只投影已用源章节 imageCount 核实完整的下载目录。 */
-export function getGentlemanArchiveFiles(mangaDir: string, verifiedSources: Set<string>) {
+export async function getGentlemanArchiveFiles(mangaDir: string, verifiedSources: Set<string>) {
   const expected = new Map<string, Map<string, Map<string, string>>>()
-  for (const [name, sources] of groupArchiveSources(mangaDir)) {
+  for (const [name, sources] of await groupArchiveSources(mangaDir)) {
     // 未核验分部的起止话号可能已变化，无法据此重建旧归档的顺延编号。
     const uncertainPrefixes = new Set(
       sources
@@ -276,7 +273,7 @@ export function getGentlemanArchiveFiles(mangaDir: string, verifiedSources: Set<
   return expected
 }
 
-export function projectGentlemanRepairPages(staged: string, chapterPath: string, archive: RepairArchive) {
+export async function projectGentlemanRepairPages(staged: string, chapterPath: string, archive: RepairArchive) {
   const projection = archive.projection!
   const chapter = path.basename(chapterPath)
   if (projection.sources) {
@@ -288,23 +285,32 @@ export function projectGentlemanRepairPages(staged: string, chapterPath: string,
   }
 
   // 旧归档没有逐页映射，只能重建话号可直接对应的章节。
-  const source = readSource(staged, false, chapter)
+  const source = await readSource(staged, false, chapter)
   if (source.format.prefixDigits > 0) return new Map<string, string>()
   const name = archive.name.slice(0, -4)
   const files = projectVerifiedPages([source], new Set([staged]), new Map())
   return files.get(name) ?? new Map<string, string>()
 }
 
-export function readGentlemanMetadata(file: string) {
+export async function readGentlemanMetadata(file: string) {
   try {
-    return fs.existsSync(file) ? read_json(file) : null
+    const json = await fs.promises.readFile(file, 'utf8').catch(ignoreMissingFile)
+    return json === undefined ? null : JSON.parse(json)
   } catch (error) {
     write_log(`[gentleman] 无法读取归档页数 ${file}: ${error}`)
     return null
   }
 }
 
-function getVerifiedSources(mangaDir: string, sources: ArchiveSource[], chapters: unknown) {
+async function hasNonEmptyImages(source: ArchiveSource) {
+  for (const image of source.imageFiles) {
+    const stat = await fs.promises.stat(path.join(source.directory, image.base)).catch(ignoreMissingFile)
+    if (!stat?.size) return false
+  }
+  return true
+}
+
+async function getVerifiedSources(mangaDir: string, sources: ArchiveSource[], chapters: unknown) {
   const verified = new Set<string>()
   if (!Array.isArray(chapters)) return verified
   const expected = new Map(
@@ -318,12 +324,7 @@ function getVerifiedSources(mangaDir: string, sources: ArchiveSource[], chapters
       expected.get(path.basename(source.directory)) !== source.imageFiles.length
     )
       continue
-    if (
-      source.imageFiles.every(
-        (image) =>
-          fs.statSync(path.join(source.directory, image.base), { throwIfNoEntry: false })?.size
-      )
-    ) {
+    if (await hasNonEmptyImages(source)) {
       verified.add(source.directory)
     }
   }
@@ -332,8 +333,8 @@ function getVerifiedSources(mangaDir: string, sources: ArchiveSource[], chapters
 
 export async function organizeGentlemanImages(mangaDir: string, outputDir: string) {
   const sourceMeta = path.join(mangaDir, '.smanga')
-  const metadata = readGentlemanMetadata(path.join(sourceMeta, 'meta.json'))
-  for (const [name, archiveSources] of groupArchiveSources(mangaDir)) {
+  const metadata = await readGentlemanMetadata(path.join(sourceMeta, 'meta.json'))
+  for (const [name, archiveSources] of await groupArchiveSources(mangaDir)) {
     const archive = path.resolve(outputDir, name)
     if (isSameOrInside(archive, mangaDir) || isSameOrInside(mangaDir, archive)) {
       throw new Error(`[gentleman] 整理目录不能与下载目录重叠: ${archive}`)
@@ -387,13 +388,13 @@ export async function organizeGentlemanImages(mangaDir: string, outputDir: strin
     }
 
     if (pagesByChapter.size === 0 && !namedCover && specialCovers.length === 0) continue
-    if (fs.existsSync(sourceMeta)) {
+    if (await pathExists(sourceMeta)) {
       const targetMeta = path.join(archive, '.smanga')
       const metaFile = path.join(targetMeta, 'meta.json')
-      const previous = readGentlemanMetadata(metaFile)
+      const previous = await readGentlemanMetadata(metaFile)
       const expected = readGentlemanArchivePages(previous)
       const pageSources = readGentlemanArchivePageSources(previous)
-      const verified = getVerifiedSources(mangaDir, archiveSources, metadata?.chapters)
+      const verified = await getVerifiedSources(mangaDir, archiveSources, metadata?.chapters)
       for (const [chapter, files] of projectVerifiedPages(archiveSources, verified, chapterMaps)) {
         expected.set(chapter, new Set([...(expected.get(chapter) ?? []), ...files.keys()]))
         const sources = pageSources.get(chapter) ?? new Map()
@@ -412,7 +413,7 @@ export async function organizeGentlemanImages(mangaDir: string, outputDir: strin
           pages: [...names],
           pageSources: [...(pageSources.get(chapter)?.values() ?? [])],
         }))
-        writeMangaMetadata(metaFile, { ...metadata, archiveChapters })
+        await saveMangaMetadata(metaFile, { ...metadata, archiveChapters })
       }
     }
     await archiveCovers(archive, namedCover, specialCovers, pagesByChapter)

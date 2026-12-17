@@ -12,15 +12,15 @@ import { writeChapterImageCount } from '#utils/chapter-meta'
 import { blockChapterRepair, hasChapterRepair } from '#utils/chapter-repair'
 import { zip_directory } from '#utils/zip'
 
-test('Toomics skips the scan when only a blocked chapter remains', ({ assert }) => {
+test('Toomics skips the scan when only a blocked chapter remains', async ({ assert }) => {
   const manga = fs.mkdtempSync(path.join(getTestDataRoot(), 'toomics-blocked-'))
   const chapter = path.join(manga, 'Chapter 1')
   const compress = path.join(manga, '.compress')
   try {
     fs.mkdirSync(`${chapter}.downloading`)
     blockChapterRepair(chapter, '原图请求失败，HTTP 404')
-    assert.isFalse(hasToomicsChapterUpdate(manga, compress, 1))
-    assert.isTrue(hasToomicsChapterUpdate(manga, compress, 2))
+    assert.isFalse(await hasToomicsChapterUpdate(manga, compress, 1))
+    assert.isTrue(await hasToomicsChapterUpdate(manga, compress, 2))
   } finally {
     fs.rmSync(manga, { recursive: true, force: true })
   }
@@ -114,7 +114,7 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     assert.equal(audit.marked, 1)
     assert.equal(audit.incomplete, 0)
     assert.deepEqual(fs.readFileSync(archive), oldZip)
-    assert.isFalse(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
+    assert.isFalse(await hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
     await assert.rejects(async () => {
       await newDownloader().downloadChapter(chapter, saveImageCount)
     }, /第 2 页 响应不是图片/)
@@ -125,8 +125,8 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     assert.isTrue(hasChapterRepair(chapter.downloadPath))
     assert.deepEqual(fs.readFileSync(archive), oldZip)
     assert.deepEqual(fs.readdirSync(path.join(cacheFolder, 'images')), ['00000.jpg'])
-    assert.isFalse(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
-    assert.isTrue(toomicsChapterExists(mangaFolder, compressFolder, chapter.chapterName))
+    assert.isFalse(await hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
+    assert.isTrue(await toomicsChapterExists(mangaFolder, compressFolder, chapter.chapterName))
 
     listTruncated = true
     await assert.rejects(async () => {
@@ -150,7 +150,7 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     assert.deepEqual((await readChapterPageFiles(archive, true)).map((file) => file.name).sort(), [
       '00000.jpg', '00001.jpg',
     ])
-    assert.isFalse(hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
+    assert.isFalse(await hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
   } finally {
     newPage.mock.restore()
     saveCookie.mock.restore()

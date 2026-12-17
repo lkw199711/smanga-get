@@ -118,14 +118,14 @@ test.group('subscribe file api', (group) => {
     assert.deepEqual(subscribe_read(), [first, second])
   })
 
-  test('OmegaScans 订阅通过 SQLite 目录解析漫画链接后入队', ({ assert }) => {
+  test('OmegaScans 订阅通过 SQLite 目录解析漫画链接后入队', async ({ assert }) => {
     const id = 90000914
     const url = 'https://omegascans.org/comics/subscribe-test'
     saveCatalogScan('omegascans', [{ id, title: 'Omega test', series_slug: 'subscribe-test' }])
     const enqueue = mock.method(mangaTask, 'enqueueSubscriptionDownload', () => true)
     try {
       const controller = new SubscribesController()
-      const result = controller.add({ request: { all: () => ({ website: 'omegascans', mangaUrl: url }) } } as any)
+      const result = await controller.add({ request: { all: () => ({ website: 'omegascans', mangaUrl: url }) } } as any)
       assert.equal(result.code, 200)
       assert.deepInclude(subscribe_read()[0], { id, url, name: 'Omega test', series_slug: 'subscribe-test' })
       assert.equal(enqueue.mock.callCount(), 1)

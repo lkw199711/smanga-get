@@ -1,12 +1,14 @@
 import * as fs from 'fs'
 import { downloadImage } from '#api/bilibili'
 import { subsribeType } from '#type/index.js'
-import { delay, saveBase64Image, write_log, get_config, make_can_be_floder } from '#utils/index'
+import { delay, saveBase64Image, write_log, get_config, make_can_be_floder, writeJson } from '#utils/index'
+import { ignoreMissingFile, pathExists } from '#utils/async-file'
 import { closeChromium, recordTaskCookieSave } from '#api/browser'
+import { readCookieText, writeCookieFile } from '#utils/cookie-file'
 import { betweenChapterDelay } from '#utils/human'
 import puppeteer from 'rebrowser-puppeteer'
 import path from 'path'
-import { subscribe_remove } from '#api/subsribe'
+import { storage } from '#services/storage-client'
 import { tryIndexMangaMetaFile, recordChapterDownload } from '#api/manga'
 
 type chapterType = {
@@ -21,14 +23,6 @@ type chapterType = {
     publishDate: string
     size: number
     count: number
-}
-
-function readCookieFile(cookieFile: string) {
-    const cookieText = fs.readFileSync(cookieFile, 'utf-8').trim()
-    if (!cookieText) return []
-
-    const cookies = JSON.parse(cookieText)
-    return Array.isArray(cookies) ? cookies : []
 }
 
 export default class Bilibili {
@@ -103,10 +97,10 @@ export default class Bilibili {
         const mangaName = make_can_be_floder(this.meta.title)
         // 创建元数据文件夹
         const metaFolder = `${this.downloadPath}/${mangaName}-smanga-info`
-        if (!fs.existsSync(metaFolder)) await fs.promises.mkdir(metaFolder, { recursive: true })
+        await fs.promises.mkdir(metaFolder, { recursive: true })
         const metaFile = `${metaFolder}/meta.json`
-        if (fs.existsSync(metaFile)) {
-            const rawData = fs.readFileSync(metaFile, 'utf-8')
+        const rawData = await fs.promises.readFile(metaFile, 'utf-8').catch(ignoreMissingFile)
+        if (rawData !== undefined) {
             const oldMetaData = JSON.parse(rawData)
 
             const oldChapterLength = oldMetaData.chapters.filter((item: any) => !item.isLocked).length
@@ -115,7 +109,7 @@ export default class Bilibili {
             // 漫画已完结 并全部购买
             if (this.meta.finished === true && newChapterLength === this.chapters.length) {
                 // 移除订阅链接
-                subscribe_remove({ website: this.website, id: this.mangaId })
+                await storage('subscribe_remove', { website: this.website, id: this.mangaId })
                 console.log(this.mangaName + ' 已完结，已移除订阅链接')
             }
 
@@ -129,7 +123,7 @@ export default class Bilibili {
 
                 // 将就封面存为新建序号
                 this.meta['verticalCover' + newNum] = oldMetaData.verticalCover
-                fs.renameSync(`${metaFolder}/cover.jpg`, `${metaFolder}/cover${newNum}.jpg`)
+                await fs.promises.rename(`${metaFolder}/cover.jpg`, `${metaFolder}/cover${newNum}.jpg`)
                 // 封面图
                 await downloadImage(this.meta.horizontalCover, `${metaFolder}/horizontalCover.jpg`)
                 await downloadImage(this.meta.squareCover, `${metaFolder}/squareCover.jpg`)
@@ -144,13 +138,13 @@ export default class Bilibili {
             }
 
             if (this.metaUpdate) {
-                await fs.writeFileSync(metaFile, JSON.stringify(this.meta, null, 2))
+                await writeJson(metaFile, this.meta)
             } else {
                 console.log(this.mangaName + ' 没有更新')
             }
         } else {
             // 写入元数据
-            await fs.writeFileSync(metaFile, JSON.stringify(this.meta, null, 2))
+            await writeJson(metaFile, this.meta)
 
             // 下载banner图
             const banners = this.meta.banners
@@ -186,7 +180,7 @@ export default class Bilibili {
 
             if (chapter.isLocked) {
                 // 虽然未解锁 但是仍然下载封面 创建目录
-                if (this.downloadLockedMeta && !fs.existsSync(chapterFolder)) {
+                if (this.downloadLockedMeta && !(await pathExists(chapterFolder))) {
                     await fs.promises.mkdir(chapterFolder, { recursive: true })
                     await downloadImage(chapter.cover, `${chapterFolder}.jpg`)
                 }
@@ -195,16 +189,15 @@ export default class Bilibili {
 
 
             // 已下载 跳过
-            if (fs.existsSync(chapterFolder)) {
-                const files = fs.readdirSync(chapterFolder)
-                if (files.length > 0) continue
-            } else {
+            const files = await fs.promises.readdir(chapterFolder).catch(ignoreMissingFile)
+            if (files?.length) continue
+            if (!files) {
                 // 创建章节文件夹
                 await fs.promises.mkdir(chapterFolder, { recursive: true })
             }
 
             // 下载封面
-            if (!fs.existsSync(`${chapterFolder}.jpg`)) {
+            if (!(await pathExists(`${chapterFolder}.jpg`))) {
                 await downloadImage(chapter.cover, `${chapterFolder}.jpg`)
             }
 
@@ -245,9 +238,10 @@ export default class Bilibili {
             },
         });
 
-        if (fs.existsSync(this.cookieFile)) {
-            const cookies = readCookieFile(this.cookieFile);
-            if (cookies.length) {
+        const cookieText = await readCookieText(this.cookieFile)
+        if (cookieText !== undefined) {
+            const cookies = cookieText.trim() ? JSON.parse(cookieText) : []
+            if (Array.isArray(cookies) && cookies.length) {
                 await this.browser.setCookie(...cookies);
             }
         } else {
@@ -397,7 +391,7 @@ export default class Bilibili {
             const imagePath = path.join(downloadPath, picName);
 
             // 保存图片
-            saveBase64Image(canvasDataURL, imagePath);
+            await saveBase64Image(canvasDataURL, imagePath);
         }
 
         write_log(`[chapter download] ${this.meta.title} ${chapter.title} 下载完成`)
@@ -533,7 +527,7 @@ export default class Bilibili {
                 const imagePath = path.join(downloadPath, picName);
 
                 // 保存图片
-                saveBase64Image(canvasDataURL, imagePath);
+                await saveBase64Image(canvasDataURL, imagePath);
                 picNum++;
             }
         }
@@ -551,8 +545,7 @@ export default class Bilibili {
     async set_cookie() {
         if (!this.browser) return;
         const cookies = await this.browser.cookies()
-        fs.mkdirSync(path.dirname(this.cookieFile), { recursive: true })
-        fs.writeFileSync(this.cookieFile, JSON.stringify(cookies, null, 2));
+        await writeCookieFile(this.cookieFile, cookies)
         console.log('bilibili-cookie更新成功', new Date().toLocaleString());
         recordTaskCookieSave()
     }

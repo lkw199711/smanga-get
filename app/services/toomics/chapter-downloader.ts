@@ -7,6 +7,7 @@ import {
   isUnavailableChapterStatus,
 } from '#utils/chapter-repair'
 import type { Page } from 'rebrowser-puppeteer'
+import type { ChapterImageCountUpdate } from '#services/storage-operations'
 import { minimumPageSize, ToomicsChapterCache } from './chapter-cache.js'
 import { hasCompleteToomicsImageList, readToomicsViewerImages } from './viewer.js'
 import { ToomicsBrowserSession } from './browser-session.js'
@@ -33,7 +34,7 @@ export class ToomicsChapterDownloader {
 
   async downloadChapter(
     chapter: ChapterInfo,
-    saveImageCount?: (imageCount: number) => void
+    metadata?: ChapterImageCountUpdate | ((imageCount: number) => void)
   ): Promise<number | undefined> {
     const { chapterName, url, downloadPath, doNotDownload } = chapter
     const cache = doNotDownload ? null : new ToomicsChapterCache(downloadPath, url)
@@ -56,7 +57,7 @@ export class ToomicsChapterDownloader {
 
         await cache.publish(
           result.imageCount,
-          () => saveImageCount?.(result.imageCount),
+          typeof metadata === 'function' ? () => metadata(result.imageCount) : metadata,
           this.options.archiveRoot
         )
         write_log(`[chapter download] ${chapterName} 下载完成`)
@@ -116,13 +117,13 @@ export class ToomicsChapterDownloader {
       }
 
       // 首次下载通过阅读器触发懒加载，续传直接检查已缓存页和缺失页。
-      if (!cache.hasSavedImages()) await this.loadViewerImages(chapterPage)
+      if (!(await cache.hasSavedImages())) await this.loadViewerImages(chapterPage)
       const images = await readToomicsViewerImages(chapterPage)
       const forbiddenImages = toomicsBrowser.image403Count
       if (images.length > 10 && forbiddenImages > images.length * 0.5) {
         const message = `[cookie] ${chapterName} 图片 403 占比过高 (${forbiddenImages}/${images.length})，判定 cookie 已过期`
         try {
-          toomicsBrowser.remove_saved_cookie()
+          await toomicsBrowser.remove_saved_cookie()
         } catch (error) {
           write_log(`[cookie] 清除过期 cookie 文件失败: ${error}`)
         }
@@ -141,12 +142,12 @@ export class ToomicsChapterDownloader {
         throw new ChapterSourceError(`${chapterName} 章节图片页码不连续或缺少末页标记`)
       }
 
-      cache.prepare(images.map((image) => image.url))
+      await cache.prepare(images.map((image) => image.url))
       onProgress?.message(`正在保存 ${chapterName} 图片 (共 ${images.length} 张)`)
       const missingPages: number[] = []
       const failures: string[] = []
       for (const { index, url: imageUrl } of images) {
-        if (cache.hasImage(index)) continue
+        if (await cache.hasImage(index)) continue
 
         let buffer: Buffer | null = toomicsBrowser.buffs[imageUrl]
         let reason = '未找到原图链接'
@@ -160,7 +161,7 @@ export class ToomicsChapterDownloader {
           }
         }
         if (buffer && buffer.length >= minimumPageSize) {
-          cache.saveImage(index, buffer)
+          await cache.saveImage(index, buffer)
         } else {
           missingPages.push(index + 1)
           failures.push(`第 ${index + 1} 页 ${reason}`)

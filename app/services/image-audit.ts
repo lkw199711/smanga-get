@@ -3,11 +3,10 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { chapterDownloadSuffix, get_config, make_can_be_floder } from '#utils/index'
 import { appendImageAuditLog } from '#utils/image-audit-log'
+import { storage } from '#services/storage-client'
 import {
-  chapterRepairBlockReason,
   hasChapterRepair,
   isRepairFileName,
-  markChapterForRepair,
   type ArchivePageSource,
   type RepairArchive,
 } from '#utils/chapter-repair'
@@ -470,11 +469,11 @@ export async function auditChapterImages(
       if (!artifact.archive) {
         if (artifact.book.root.role === 'download' && !(expected instanceof Set)) {
           const minimum = result.expected ?? (checkImageSize ? result.actual : undefined)
-          const created = markChapterForRepair(artifact.file, minimum, undefined, { checkImageSize, website: site, audit })
+          const created = await storage('markChapterForRepair', artifact.file, minimum, undefined, { checkImageSize, website: site, audit })
           if (created) summary.marked++
           category = 'mark'
           details.push(created ? '已标记待修复' : '已有待修复标记')
-          const blockedReason = !created && chapterRepairBlockReason(artifact.file)
+          const blockedReason = !created && await storage('chapterRepairBlockReason', artifact.file)
           if (blockedReason) details.push(`已停止自动重试，${blockedReason}`)
         }
         return
@@ -587,7 +586,7 @@ export async function auditChapterImages(
             ?? artifact.book.counts.get(normalizeName(chapter))
             ?? (chapters.length === 1 ? observedMinimum : undefined)
           : observedMinimum
-        if (markChapterForRepair(
+        if (await storage('markChapterForRepair',
           chapterPath,
           minimum,
           index === chapters.length - 1 ? archive : undefined,
@@ -596,7 +595,7 @@ export async function auditChapterImages(
           summary.marked++
           created = true
         } else {
-          const reason = chapterRepairBlockReason(chapterPath)
+          const reason = await storage('chapterRepairBlockReason', chapterPath)
           if (reason) blocked.push(chapters.length === 1 ? reason : `${chapter} ${reason}`)
         }
         category = 'mark'
@@ -654,8 +653,7 @@ export async function auditChapterImages(
           }
         }
         if (verifiedSources.size && books.some((item) => item.root.role !== 'download')) {
-          const { getGentlemanArchiveFiles } = await import('./gentleman-organize.js')
-          for (const [name, pages] of getGentlemanArchiveFiles(book.directory, verifiedSources)) {
+          for (const [name, pages] of await storage('getGentlemanArchiveFiles', book.directory, verifiedSources)) {
             projected.set(normalizeName(name), pages)
           }
         }

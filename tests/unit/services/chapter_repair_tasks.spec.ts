@@ -88,7 +88,7 @@ test('each repair button queues repair-only downloads for its own site', async (
       ['toomics-repair-download', 'Toomics Book'],
       ['gentleman-repair-download', 'Gentleman Book'],
     ]) {
-      const result = controller.trigger({ request: { all: () => ({ type }) } } as any)
+      const result = await controller.trigger({ request: { all: () => ({ type }) } } as any)
       assert.propertyVal(result, 'count', 1)
       assert.deepEqual(queued.map(({ website }) => website), [type])
       const queue = new MangaTask(queued.splice(0))

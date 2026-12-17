@@ -1,6 +1,6 @@
 import type { HttpContext } from '@adonisjs/core/http'
 import { isTaskQueueKey, mangaTask } from '#api/task'
-import { subscribe_read } from '#api/subsribe'
+import { storage } from '#services/storage-client'
 import type { subsribeType } from '#type/index.js'
 import { write_log } from '#utils/index'
 import { normalizeSubscriptionTask } from '#utils/source-manga-identity'
@@ -9,8 +9,8 @@ import { normalizeImportedTasks } from '#api/task_import'
 import { imageAuditTasks, isImageAuditTask } from '#services/image-audit'
 import { chapterRepairDownloadTasks, isChapterRepairDownloadTask } from '#services/chapter-repair-download'
 
-function addSubscribeTasks(website: string) {
-    const subscribes = subscribe_read()
+async function addSubscribeTasks(website: string) {
+    const subscribes = await storage('subscribe_read')
     const tasks = subscribes.filter((item: subsribeType) => item.website === website)
 
     tasks.forEach((task: subsribeType) => {
@@ -89,7 +89,7 @@ export default class TasksController {
         }
     }
 
-    trigger({ request }: HttpContext) {
+    async trigger({ request }: HttpContext) {
         const { type } = request.all()
 
         const utilityTask = isImageAuditTask(type) ? imageAuditTasks[type]
@@ -131,7 +131,7 @@ export default class TasksController {
         }
 
         if (type === 'gentleman') {
-            const count = addSubscribeTasks('gentleman')
+            const count = await addSubscribeTasks('gentleman')
 
             write_log(`[task]Gentleman 订阅任务已添加 ${count} 个`)
 

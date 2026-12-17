@@ -10,14 +10,14 @@ export async function downloadImage(url: string, path: string, reTry: boolean = 
         });
 
         // 将图片数据写入文件
-        fs.writeFileSync(path, response.data);
+        await fs.promises.writeFile(path, response.data);
         console.log('图片下载成功:', path);
     } catch (error) {
 
         console.error('下载图片时出错:', error.message, url);
 
         if (reTry) {
-            downloadImage(url, path, false)
+            await downloadImage(url, path, false)
         }
     }
 }

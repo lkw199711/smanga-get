@@ -1,15 +1,11 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
-import { subscribe_read } from '#api/subsribe'
-import { chapterRepairStore } from '#services/chapter-repair-store'
-import { listOmegaCatalog } from '#services/source-manga-catalog'
+import { storage } from '#services/storage-client'
+import type { CatalogManga } from '#services/source-manga-catalog'
 import type { subsribeType, taskType } from '#type/index.js'
 import {
-  chapterRepairArchives,
   findChapterRepairName,
-  importLegacyChapterRepairs,
   isRepairFileName,
-  pendingChapterRepairs,
   resolveChapterRepairDirectory,
 } from '#utils/chapter-repair'
 import { get_config, make_can_be_floder, write_log } from '#utils/index'
@@ -32,7 +28,7 @@ export async function importConfiguredChapterRepairs() {
     const root = config[site]?.downloadPath
     if (typeof root !== 'string' || !root.trim()) continue
     try {
-      await importLegacyChapterRepairs(root, site)
+      await storage('importLegacyChapterRepairs', root, site)
     } catch (error) {
       write_log(`[chapter repair] 无法迁移 ${root} 的旧标记 (${error})`)
     }
@@ -99,9 +95,11 @@ export async function resolveChapterRepairTask(
   manga: string,
   ready: Set<string>,
   preferred?: subsribeType,
-  subscriptions = subscribe_read(),
-  omegaBooks = site === 'omegascans' ? listOmegaCatalog() : []
+  subscriptions?: subsribeType[],
+  omegaBooks?: CatalogManga[]
 ): Promise<taskType | undefined> {
+  subscriptions ??= await storage('subscribe_read')
+  omegaBooks ??= site === 'omegascans' ? await storage('listOmegaCatalog') : []
   const config = get_config(site) ?? {}
   const name = path.basename(manga)
   const website = site.startsWith('toomics-') ? 'toomics' : site
@@ -109,7 +107,7 @@ export async function resolveChapterRepairTask(
   if (config.compressPath) folders.add(path.join(config.compressPath, name))
   if (site === 'gentleman' && config.organizePath) folders.add(path.join(config.organizePath, name))
   for (const chapterName of ready) {
-    for (const archive of chapterRepairArchives(path.join(manga, chapterName))) {
+    for (const archive of await storage('chapterRepairArchives', path.join(manga, chapterName))) {
       const destination = archive.location === 'organized' ? config.organizePath : config.compressPath
       if (archive.projection && archive.location !== 'download' && destination) {
         folders.add(path.join(destination, archive.projection.book))
@@ -173,8 +171,8 @@ export async function resolveChapterRepairTask(
 /** 只从有可执行标记的本地漫画目录生成修复任务。 */
 async function collectChapterRepairDownloads(website: RepairSite): Promise<taskType[]> {
   const tasks: taskType[] = []
-  const subscriptions = subscribe_read()
-  const omegaBooks = website === 'omegascans' ? listOmegaCatalog() : []
+  const subscriptions = await storage('subscribe_read')
+  const omegaBooks = website === 'omegascans' ? await storage('listOmegaCatalog') : []
   const sites: readonly RepairSiteKey[] = website === 'toomics' ? toomicsSites : [website]
   for (const site of sites) {
     const config = get_config(site) ?? {}
@@ -183,7 +181,7 @@ async function collectChapterRepairDownloads(website: RepairSite): Promise<taskT
     try {
       root = resolveChapterRepairDirectory(config.downloadPath)
       if (!(await fs.stat(root)).isDirectory()) continue
-      await importLegacyChapterRepairs(root, site)
+      await storage('importLegacyChapterRepairs', root, site)
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
         write_log(`[chapter repair] 无法读取 ${config.downloadPath} 的修复信息 (${error})`)
@@ -191,7 +189,7 @@ async function collectChapterRepairDownloads(website: RepairSite): Promise<taskT
       continue
     }
 
-    for (const manga of chapterRepairStore().listManga(root)) {
+    for (const manga of await storage('listRepairManga', root)) {
       const name = path.basename(manga)
       if (name.startsWith('.') || !isRepairFileName(name)) continue
       try {
@@ -199,7 +197,7 @@ async function collectChapterRepairDownloads(website: RepairSite): Promise<taskT
           if (error.code !== 'ENOENT') throw error
         })
         if (directory && !directory.isDirectory()) continue
-        const ready = pendingChapterRepairs(manga, 'ready')
+        const ready = await storage('pendingChapterRepairs', manga, 'ready')
         if (!ready.size) continue
 
         const task = await resolveChapterRepairTask(site, manga, ready, undefined, subscriptions, omegaBooks)

@@ -3,6 +3,7 @@ import path from 'path'
 import type { taskType } from '#type/index.js'
 import { get_config, write_log, dataRoot } from '#utils/index'
 import { randomInt } from '#utils/human'
+import { ignoreMissingFile, queueFileOperation, writeFileAtomically } from '#utils/async-file'
 
 /**
  * 任务调度器接口
@@ -30,6 +31,8 @@ export interface TaskScheduler {
    * @returns false 时中断任务循环
    */
   shouldContinue(): boolean
+
+  flush?(): Promise<void>
 }
 
 /**
@@ -64,15 +67,18 @@ interface SchedulerState {
 
 const STATE_FILE = path.join(dataRoot, 'data', 'scheduler-state.json')
 
-function readState(): SchedulerState {
+async function readState(): Promise<SchedulerState> {
   try {
-    if (fs.existsSync(STATE_FILE)) {
-      return JSON.parse(fs.readFileSync(STATE_FILE, 'utf-8'))
-    }
+    const raw = await fs.promises.readFile(STATE_FILE, 'utf-8').catch(ignoreMissingFile)
+    if (raw !== undefined) return JSON.parse(raw)
   } catch {
     write_log('[AntiBotScheduler] 读取调度状态失败，使用默认值')
   }
 
+  return emptyState()
+}
+
+function emptyState(): SchedulerState {
   return {
     currentDay: '',
     todayDownloaded: 0,
@@ -83,16 +89,14 @@ function readState(): SchedulerState {
   }
 }
 
-function writeState(state: SchedulerState): void {
-  try {
-    const dir = path.dirname(STATE_FILE)
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true })
-    }
-    fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2), 'utf-8')
-  } catch {
+function writeState(state: SchedulerState) {
+  const content = JSON.stringify(state, null, 2)
+  return queueFileOperation(STATE_FILE, async () => {
+    await fs.promises.mkdir(path.dirname(STATE_FILE), { recursive: true })
+    await writeFileAtomically(STATE_FILE, content)
+  }).catch(() => {
     // 静默失败，不影响主流程
-  }
+  })
 }
 
 // ── 时间窗口工具 ────────────────────────────────────────────
@@ -138,14 +142,15 @@ let thisSingleton: AntiBotScheduler | null = null
  * 仅在实际下载了章节后才 +1，避免元数据获取等操作消耗配额。
  */
 export class AntiBotScheduler implements TaskScheduler {
-  private state: SchedulerState
+  private state = emptyState()
+  private stateReady?: Promise<void>
+  private pendingWrite?: Promise<void>
   private config: any
   private initialized = false
   /** 当前任务是否为 toomics 任务（由 beforeTask 设置，供 shouldContinue 判断） */
   private currentTaskIsToomics = false
 
   constructor() {
-    this.state = readState()
     this.config = get_config('toomics') || {}
     thisSingleton = this
   }
@@ -155,7 +160,10 @@ export class AntiBotScheduler implements TaskScheduler {
   async beforeTask(task: taskType): Promise<void> {
     // 仅对 toomics 任务生效，其他网站直通；antiBotEnabled=false 时也直通
     this.currentTaskIsToomics = this.isToomicsTask(task)
-    if (!this.currentTaskIsToomics || !this.isAntiBotEnabled()) return
+    if (!this.currentTaskIsToomics) return
+    this.stateReady ??= readState().then((state) => { this.state = state })
+    await this.stateReady
+    if (!this.isAntiBotEnabled()) return
 
     this.ensureInitialized()
 
@@ -191,6 +199,7 @@ export class AntiBotScheduler implements TaskScheduler {
 
     // 不再自动 +1：由下载器通过 reportMangaDownloaded() 主动上报
     this.persist()
+    await this.flush()
   }
 
   /**
@@ -372,7 +381,11 @@ export class AntiBotScheduler implements TaskScheduler {
 
   /** 持久化当前状态 */
   private persist(): void {
-    writeState(this.state)
+    this.pendingWrite = writeState(this.state)
+  }
+
+  async flush() {
+    await this.pendingWrite
   }
 }
 

@@ -11,19 +11,19 @@ function parseLogContent(content: string) {
 }
 
 export default class LogsController {
-    clear() {
-        clear_log()
+    async clear() {
+        await clear_log()
         return {
             code: 200,
             message: 'Log cleared successfully',
         }
     }
 
-    get({ request }: HttpContext) {
+    async get({ request }: HttpContext) {
         const query = request.qs()
         const date = typeof query.date === 'string' ? query.date : undefined
-        if (query.category === 'image-audit') return parseLogContent(readImageAuditLog(date))
-        const content = date ? get_log_by_date(date) : get_log()
+        if (query.category === 'image-audit') return parseLogContent(await readImageAuditLog(date))
+        const content = await (date ? get_log_by_date(date) : get_log())
         return parseLogContent(content)
     }
 

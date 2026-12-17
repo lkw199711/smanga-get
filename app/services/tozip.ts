@@ -3,8 +3,9 @@ import { spawn } from "node:child_process";
 import fs from 'fs';
 import path from 'path';
 import { createRequire } from 'module'
-import { pendingChapterRepairs } from '#utils/chapter-repair'
-import { s_delete, copy_folder, read_json, get_config, chapterDownloadSuffix } from "#utils/index";
+import { storage } from '#services/storage-client'
+import { pathExists } from '#utils/async-file'
+import { copyFolder, get_config, chapterDownloadSuffix } from "#utils/index";
 const require = createRequire(import.meta.url)
 const archiver = require('archiver');
 
@@ -25,7 +26,7 @@ class ToZip {
   }
 
   async start() {
-    const items = fs.readdirSync(this.mangaFloder)
+    const items = await fs.promises.readdir(this.mangaFloder)
     for (let i = 0; i < items.length; i++) {
       const fileName = items[i]
       const filePath = path.join(this.mangaFloder, fileName)
@@ -38,15 +39,15 @@ class ToZip {
       } else {
         const metaFile = `${filePath}-smanga-info\\meta.json`
 
-        if (!fs.existsSync(outMangaPath)) {
-          fs.mkdirSync(outMangaPath, { recursive: true })
+        if (!(await pathExists(outMangaPath))) {
+          await fs.promises.mkdir(outMangaPath, { recursive: true })
         }
 
         // 复制元数据文件夹
-        copy_folder(`${filePath}-smanga-info`, `${this.outFloder}\\${fileName}-smanga-info`)
+        await copyFolder(`${filePath}-smanga-info`, `${this.outFloder}\\${fileName}-smanga-info`)
         // await zip_jpg(filePath, `${this.outFloder}\\${fileName}-covers.zip`);
         // 漫画文件夹为空 跳过
-        if (fs.readdirSync(filePath).length === 0) {
+        if ((await fs.promises.readdir(filePath)).length === 0) {
           console.log('漫画文件夹为空', fileName)
           continue
         }
@@ -141,9 +142,9 @@ function zip_jpg(sourceDir: string, outputPath: string) {
 
 async function zipAndRemoveFolders(sourceDir: string, outputPath: string) {
   try {
-    const repairs = pendingChapterRepairs(sourceDir)
+    const repairs = await storage('pendingChapterRepairs', sourceDir)
     // 读取目录内容
-    const items = fs.readdirSync(sourceDir, { withFileTypes: true });
+    const items = await fs.promises.readdir(sourceDir, { withFileTypes: true });
 
     // 筛选出子文件夹
     // const folders = items.filter(item => item.isDirectory());
@@ -161,7 +162,7 @@ async function zipAndRemoveFolders(sourceDir: string, outputPath: string) {
       if (!item.isDirectory()) {
         const sourceFile = path.join(sourceDir, item.name);
         const outputFile = path.join(outputPath, item.name);
-        fs.copyFileSync(sourceFile, outputFile);
+        await fs.promises.copyFile(sourceFile, outputFile);
         continue;
       }
 
@@ -169,7 +170,7 @@ async function zipAndRemoveFolders(sourceDir: string, outputPath: string) {
         // 复制文件夹
         const sourceFile = path.join(sourceDir, item.name);
         const outputFile = path.join(outputPath, item.name);
-        copy_folder(sourceFile, outputFile);
+        await copyFolder(sourceFile, outputFile);
         continue;
       }
 
@@ -178,7 +179,7 @@ async function zipAndRemoveFolders(sourceDir: string, outputPath: string) {
       const zipPath = path.join(outputPath, `${item.name}.zip`);
 
       // 检查是否存在 zip 文件 存在则跳过
-      if (fs.existsSync(zipPath)) {
+      if (await pathExists(zipPath)) {
         // fs.rmSync(zipPath, { recursive: true, force: true });
         continue;
       }

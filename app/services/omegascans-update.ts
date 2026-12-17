@@ -1,10 +1,10 @@
-import { read_json, write_log, make_can_be_floder, get_config, dataRoot } from '#utils/index'
+import { readJson, write_log, make_can_be_floder, get_config, dataRoot } from '#utils/index'
 import { omegascansBrowser } from '#api/browser'
 import { mangaTask } from '#api/task'
 import fs from 'node:fs'
 import path from 'node:path'
-import { countHandledOmegaChapters } from '#services/omegascans_local'
-import { saveCatalogScan } from '#services/source-manga-catalog'
+import { storage } from '#services/storage-client'
+import { pathExists } from '#utils/async-file'
 
 export default class OmegaScansUpdate {
   page: any // Puppeteer 页面对象
@@ -21,18 +21,16 @@ export default class OmegaScansUpdate {
   async start() {
     // 确保快照目录存在
     const snapshotDir = path.join(dataRoot, 'data', 'snapshots', 'omegascans')
-    if (!fs.existsSync(snapshotDir)) {
-      fs.mkdirSync(snapshotDir, { recursive: true })
-    }
+    await fs.promises.mkdir(snapshotDir, { recursive: true })
 
     const now = new Date()
     const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
     const snapshotFile = path.join(snapshotDir, `${today}.json`)
 
     let res: any
-    if (fs.existsSync(snapshotFile)) {
+    if (await pathExists(snapshotFile)) {
       try {
-        res = JSON.parse(fs.readFileSync(snapshotFile, 'utf-8'))
+        res = JSON.parse(await fs.promises.readFile(snapshotFile, 'utf-8'))
         write_log(
           `[omegascans update] 使用当日快照，${res.data?.length || 0} 部漫画（跳过 API 请求）`
         )
@@ -56,7 +54,7 @@ export default class OmegaScansUpdate {
       // 写入快照（直接写目标文件，避免 Docker 9p 跨文件系统 temp→rename 不可见问题）
       try {
         const snapshotJson = JSON.stringify(res, null, 2)
-        fs.writeFileSync(snapshotFile, snapshotJson, 'utf-8')
+        await fs.promises.writeFile(snapshotFile, snapshotJson, 'utf-8')
         write_log(`[omegascans update] API 请求完成，快照已保存`)
       } catch (error) {
         write_log(
@@ -70,10 +68,9 @@ export default class OmegaScansUpdate {
       write_log('[manga update]漫画列表获取失败')
       return
     }
-    const mangaList = saveCatalogScan('omegascans', res.data, { observedAt: fs.statSync(snapshotFile).mtime.toISOString() })
-    mangaList
-      .filter((manga) => {
-        if (manga.status === 'Dropped' || !manga.slug) return false
+    const mangaList = await storage('saveCatalogScan', 'omegascans', res.data, { observedAt: (await fs.promises.stat(snapshotFile)).mtime.toISOString() })
+    for (const manga of mangaList) {
+        if (manga.status === 'Dropped' || !manga.slug) continue
         const mangaName = make_can_be_floder(manga.name)
         const mangaFolder = path.join(this.downloadPath, mangaName)
         const mangaCompressFolder = path.join(this.compressPath, mangaName)
@@ -81,17 +78,14 @@ export default class OmegaScansUpdate {
         const metaFile = path.join(metaFolder, 'meta.json')
 
         // 入队前比对：本地已下载 >= 可下载章节数 → 无更新，跳过不入队
-        const localCount = countHandledOmegaChapters(mangaFolder, mangaCompressFolder)
-        if (localCount >= (manga.downloadableChapters ?? 0)) return false
+        const localCount = await storage('countHandledOmegaChapters', mangaFolder, mangaCompressFolder)
+        if (localCount >= (manga.downloadableChapters ?? 0)) continue
 
-        if (fs.existsSync(metaFile)) {
-          const oldMeta = read_json(metaFile) || {}
-          if (oldMeta?.status === 'Completed' && manga.status === 'Completed') return
+        if (await pathExists(metaFile)) {
+          const oldMeta = (await readJson(metaFile)) || {}
+          if (oldMeta?.status === 'Completed' && manga.status === 'Completed') continue
         }
 
-        return true
-      })
-      .forEach((manga) => {
         mangaTask.enqueueSubscriptionDownload({
           id: manga.id,
           name: manga.name,
@@ -102,7 +96,7 @@ export default class OmegaScansUpdate {
           fromCatalogScan: true,
           chapterCount: manga.downloadableChapters,
         })
-      })
+    }
   }
 
   async page_open() {

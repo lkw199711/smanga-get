@@ -1,8 +1,7 @@
 import type { HttpContext } from '@adonisjs/core/http'
 import { mangaTask } from '#api/task'
 import { write_log } from '#utils/index'
-import { subscribe_add, subscribe_remove, subscribe_clear, subscribe_read, subscribe_reorder } from '#api/subsribe'
-import { findOmegaCatalogSlug, getCatalogManga } from '#services/source-manga-catalog'
+import { storage } from '#services/storage-client'
 import { isToomicsManga, positiveMangaId } from '#utils/source-manga-identity'
 import { isRepairFileName } from '#utils/chapter-repair'
 import type { ChapterRepairSelection } from '#type/index.js'
@@ -16,7 +15,7 @@ import {
 
 export default class SubscribesController {
     get() {
-        return subscribe_read()
+        return storage('subscribe_read')
     }
 
     async dashboard({ request }: HttpContext) {
@@ -76,7 +75,7 @@ export default class SubscribesController {
         }
     }
 
-    add({ request }: HttpContext) {
+    async add({ request }: HttpContext) {
         const input = request.all()
         const { website, langTag, moveEndSubscribe } = input
         const submittedUrl = input.mangaUrl || input.url
@@ -89,7 +88,8 @@ export default class SubscribesController {
             const slug = typeof url === 'string'
                 ? url.match(/^https?:\/\/(?:www\.)?omegascans\.org\/(?:comics|series)\/([\w-]+)\/?(?:[?#].*)?$/i)?.[1]
                 : undefined
-            const known = positiveMangaId(id) ? getCatalogManga(website, id) : slug ? findOmegaCatalogSlug(slug) : undefined
+            const known = positiveMangaId(id) ? await storage('getCatalogManga', website, id)
+                : slug ? await storage('findOmegaCatalogSlug', slug) : undefined
             id = known?.id ?? positiveMangaId(id)
             name = name || known?.name
             series_slug = known?.slug ?? slug ?? series_slug
@@ -103,7 +103,7 @@ export default class SubscribesController {
         }
 
         const subscription = { website, id, name, url, langTag, series_slug, moveEndSubscribe }
-        if (!subscribe_add(subscription)) {
+        if (!(await storage('subscribe_add', subscription))) {
             return {
                 code: 400,
                 message: 'Subscribe already exists',
@@ -119,7 +119,7 @@ export default class SubscribesController {
         }
     }
 
-    reorder({ request }: HttpContext) {
+    async reorder({ request }: HttpContext) {
         const { subscribes } = request.all()
 
         if (!Array.isArray(subscribes)) {
@@ -129,7 +129,7 @@ export default class SubscribesController {
             }
         }
 
-        const nextSubscribes = subscribe_reorder(subscribes)
+        const nextSubscribes = await storage('subscribe_reorder', subscribes)
 
         return {
             code: 200,
@@ -138,7 +138,7 @@ export default class SubscribesController {
         }
     }
 
-    remove({ request }: HttpContext) {
+    async remove({ request }: HttpContext) {
         const { website, id, name, url, mangaUrl, langTag } = request.all()
 
         if (!website || id === null || id === undefined || id === '') {
@@ -148,7 +148,7 @@ export default class SubscribesController {
             }
         }
 
-        const removed = subscribe_remove({ website, id, name, url: url || mangaUrl, langTag })
+        const removed = await storage('subscribe_remove', { website, id, name, url: url || mangaUrl, langTag })
         if (removed) mangaTask.removeSubscriptionDownload(removed)
 
         write_log(`[subscribe]${website} ${id} 订阅删除成功`)
@@ -159,8 +159,8 @@ export default class SubscribesController {
         }
     }
 
-    clear() {
-        subscribe_clear();
+    async clear() {
+        await storage('subscribe_clear')
 
         return {
             code: 200,
