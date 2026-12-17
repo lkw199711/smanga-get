@@ -300,6 +300,8 @@ export default class OmegaScans {
         });
 */
     await this.page_open()
+    // 章节页只读取 HTML，原图由 download_image 在独立页面下载。
+    omegascansBrowser.block_images_on_page(this.page)
     const [response, pageError] = await this.page
       .goto(chapterUrl, {
         waitUntil: 'domcontentloaded',

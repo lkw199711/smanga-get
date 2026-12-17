@@ -171,6 +171,7 @@ class UseBrowser {
   private bufferOrder: string[] = []
   private launchPromise: Promise<void> | null = null
   private imageLoadingEnabled = true
+  private readonly pagesWithoutImages = new WeakSet<puppeteer.Page>()
   website = ''
 
   constructor(options: BrowserOptions = defaultParams) {
@@ -397,6 +398,10 @@ class UseBrowser {
     if (!enabled) this.clear_buffs()
   }
 
+  block_images_on_page(page: puppeteer.Page) {
+    this.pagesWithoutImages.add(page)
+  }
+
   /**
    * 取出并移除已捕获的图片响应，同时维护缓存容量计数。
    * 调用方保存图片后即可释放这份内存，避免长章节持续占用 buffer。
@@ -490,11 +495,12 @@ class UseBrowser {
   }
 
   // 默认请求策略：中断噪声较大的广告/追踪脚本，其余请求继续。
-  protected async handleRequest(_page: puppeteer.Page, request: puppeteer.HTTPRequest) {
+  protected async handleRequest(page: puppeteer.Page, request: puppeteer.HTTPRequest) {
     const resourceType = request.resourceType()
     const url = request.url()
     const shouldAbort =
-      (resourceType === 'image' && !this.imageLoadingEnabled) ||
+      (resourceType === 'image' &&
+        (!this.imageLoadingEnabled || this.pagesWithoutImages.has(page))) ||
       ((resourceType === 'script' || resourceType === 'ping') &&
         adDomains.some((domain) => url.includes(domain)))
 

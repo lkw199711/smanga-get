@@ -44,6 +44,35 @@ test.group('browser lifecycle', () => {
     assert.equal(continued, 1)
   })
 
+  test('只拦截指定页面的图片请求', async ({ assert }) => {
+    const manager = new UseBrowser({ website: 'unit-test' })
+    const chapterPage = makePage()
+    const downloadPage = makePage()
+    const actions: string[] = []
+
+    manager.block_images_on_page(chapterPage as any)
+    for (const [page, resourceType] of [
+      [chapterPage, 'image'],
+      [chapterPage, 'document'],
+      [chapterPage, 'script'],
+      [downloadPage, 'image'],
+    ] as const) {
+      await (manager as any).handleRequest(page, {
+        resourceType: () => resourceType,
+        url: () => 'https://example.test/resource',
+        abort: async () => actions.push(`abort ${resourceType}`),
+        continue: async () => actions.push(`continue ${resourceType}`),
+      })
+    }
+
+    assert.deepEqual(actions, [
+      'abort image',
+      'continue document',
+      'continue script',
+      'continue image',
+    ])
+  })
+
   test('close 会在等待 Chromium 退出前清空浏览器引用', async ({ assert }) => {
     const manager = new UseBrowser({ website: 'unit-test' })
     let releaseClose!: () => void
