@@ -201,8 +201,6 @@ export default class Toomics {
       mangaName: this.mangaName,
       keepMangaFolder: initialRepairs.size > 0,
       downloadPath: this.downloadPath,
-      compressPath: this.compressPath,
-      chapterCount: this.chapterCount,
       config: this.config,
       adult: this.adult,
       scrollStep: this.scrollStep,
@@ -484,6 +482,7 @@ export default class Toomics {
       write_log(`[toomics] ${this.mangaName} 登录后噪声浏览`)
       const noisePage = await toomicsBrowser.new_page()
       if (!noisePage) return
+      toomicsBrowser.block_images_on_page(noisePage)
 
       // 访问首页
       await noisePage
@@ -524,6 +523,7 @@ export default class Toomics {
       write_log(`[toomics] ${this.mangaName} 任务间隙噪声浏览 (第 ${this.mangaDownloadedCount} 部)`)
       const noisePage = await toomicsBrowser.new_page()
       if (!noisePage) return
+      toomicsBrowser.block_images_on_page(noisePage)
 
       // 访问首页
       await noisePage

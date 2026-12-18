@@ -3,7 +3,7 @@ import { delay, write_log, TaskPauseError, TaskAbortError } from '#utils/index'
 import { toomicsBrowser } from '#api/browser'
 
 /** 登录按钮的 Tailwind 样式类名，用于检测 cookie 是否过期 */
-const LOGIN_BUTTON_CLASS = /flex h-11 w-full items-center justify-center rounded-lg bg-white px-4 text-base font-bold text-gray-900/gs
+const LOGIN_BUTTON_CLASS = /flex h-11 w-full items-center justify-center rounded-lg bg-white px-4 text-base font-bold text-gray-900/
 
 /**
  * Toomics 浏览器会话管理
@@ -59,6 +59,7 @@ export class ToomicsBrowserSession {
 
     const page = await toomicsBrowser.new_page()
     if (!page) return false
+    toomicsBrowser.block_images_on_page(page)
 
     let pendingError: any = null
 
@@ -75,6 +76,9 @@ export class ToomicsBrowserSession {
       // 检测登录按钮是否可见：可见说明 cookie 过期，需要重新登录
       if (LOGIN_BUTTON_CLASS.test(homePageHtml)) {
         write_log('[cookie] cookie 过期，尝试重新登录')
+        toomicsBrowser.allow_images_on_page(page)
+        // 重新加载已被拦截的图片，避免登录表单复用页面上已失败的验证图片。
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 60_000 }).catch(() => {})
         await this.performLogin(page)
       }
 

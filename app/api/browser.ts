@@ -411,6 +411,14 @@ class UseBrowser {
     this.pagesWithoutImages.add(page)
   }
 
+  allow_images_on_page(page: puppeteer.Page) {
+    this.pagesWithoutImages.delete(page)
+  }
+
+  protected imagesBlockedOnPage(page: puppeteer.Page) {
+    return !this.imageLoadingEnabled || this.pagesWithoutImages.has(page)
+  }
+
   /**
    * 取出并移除已捕获的图片响应，同时维护缓存容量计数。
    * 调用方保存图片后即可释放这份内存，避免长章节持续占用 buffer。
@@ -508,8 +516,7 @@ class UseBrowser {
     const resourceType = request.resourceType()
     const url = request.url()
     const shouldAbort =
-      (resourceType === 'image' &&
-        (!this.imageLoadingEnabled || this.pagesWithoutImages.has(page))) ||
+      (resourceType === 'image' && this.imagesBlockedOnPage(page)) ||
       ((resourceType === 'script' || resourceType === 'ping') &&
         adDomains.some((domain) => url.includes(domain)))
 
@@ -606,7 +613,7 @@ class UseToomicsBrowser extends UseBrowser {
 
   // 优先把缓存图片直接返回给页面，未命中时再走网络请求。
   protected async handleRequest(page: puppeteer.Page, request: puppeteer.HTTPRequest) {
-    if (request.resourceType() === 'image') {
+    if (request.resourceType() === 'image' && !this.imagesBlockedOnPage(page)) {
       const cacheDir = this.getCacheDir(page.url())
 
       if (cacheDir) {

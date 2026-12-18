@@ -3,6 +3,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { mock } from 'node:test'
 import { UseBrowser, toomicsBrowser } from '#api/browser'
+import ToomicsAll from '#services/toomics-all'
+import ToomicsDayUpdate from '#services/toomics-update'
+import { ToomicsBrowserSession } from '#services/toomics/browser-session'
 import { getTestDataFile, resetTestDataDir } from '#tests/helpers/test_data_dir'
 import { readCookieText, removeCookieFile, writeCookieFile } from '#utils/cookie-file'
 
@@ -74,28 +77,36 @@ test.group('browser lifecycle', () => {
     const manager = new UseBrowser({ website: 'unit-test' })
     const chapterPage = makePage()
     const downloadPage = makePage()
+    const otherBlockedPage = makePage()
     const actions: string[] = []
 
+    const request = (resourceType: string) => ({
+      resourceType: () => resourceType,
+      url: () => 'https://example.test/resource',
+      abort: async () => actions.push(`abort ${resourceType}`),
+      continue: async () => actions.push(`continue ${resourceType}`),
+    })
     manager.block_images_on_page(chapterPage as any)
+    manager.block_images_on_page(otherBlockedPage as any)
     for (const [page, resourceType] of [
       [chapterPage, 'image'],
       [chapterPage, 'document'],
       [chapterPage, 'script'],
       [downloadPage, 'image'],
     ] as const) {
-      await (manager as any).handleRequest(page, {
-        resourceType: () => resourceType,
-        url: () => 'https://example.test/resource',
-        abort: async () => actions.push(`abort ${resourceType}`),
-        continue: async () => actions.push(`continue ${resourceType}`),
-      })
+      await (manager as any).handleRequest(page, request(resourceType))
     }
+    manager.allow_images_on_page(chapterPage as any)
+    await (manager as any).handleRequest(chapterPage, request('image'))
+    await (manager as any).handleRequest(otherBlockedPage, request('image'))
 
     assert.deepEqual(actions, [
       'abort image',
       'continue document',
       'continue script',
       'continue image',
+      'continue image',
+      'abort image',
     ])
   })
 
@@ -122,6 +133,101 @@ test.group('browser lifecycle', () => {
 
     releaseClose()
     await closePromise
+  })
+
+  test('Toomics 登录检查禁图，重新登录前恢复图片并刷新页面', async ({ assert }) => {
+    const actions: string[] = []
+    const session = new ToomicsBrowserSession({ langTag: 'tc', userName: '', passWord: '', config: {} })
+    const previousBrowser = toomicsBrowser.browser
+    toomicsBrowser.browser = { connected: true } as any
+    const mocks = [
+      mock.method(toomicsBrowser, 'get_cookie', async () => {}),
+      mock.method(toomicsBrowser, 'save_cookie', async () => {}),
+      mock.method(toomicsBrowser, 'new_page', async () => ({
+        async goto() { actions.push('打开首页') },
+        async content() {
+          return 'flex h-11 w-full items-center justify-center rounded-lg bg-white px-4 text-base font-bold text-gray-900'
+        },
+        async reload() { actions.push('刷新页面') },
+        async close() {},
+      })),
+      mock.method(toomicsBrowser, 'block_images_on_page', () => actions.push('禁图')),
+      mock.method(toomicsBrowser, 'allow_images_on_page', () => actions.push('恢复图片')),
+      mock.method(session as any, 'performLogin', async () => { actions.push('登录') }),
+    ]
+    try {
+      const expected = ['禁图', '打开首页', '恢复图片', '刷新页面', '登录']
+      assert.isTrue(await session.init())
+      assert.isTrue(await session.init())
+      assert.deepEqual(actions, [...expected, ...expected])
+    } finally {
+      mocks.forEach((method) => method.mock.restore())
+      toomicsBrowser.browser = previousBrowser
+    }
+  })
+
+  test('Toomics 排行榜跳转前的首页和正式排行榜均禁图', async ({ assert }) => {
+    const actions: string[] = []
+    const page = {
+      async goto(url: string) { actions.push(url) },
+      async waitForSelector() {},
+      async waitForNavigation() {},
+      async evaluate() {},
+    }
+    const mocks = [
+      mock.method(toomicsBrowser, 'block_images_on_page', () => actions.push('禁图')),
+      mock.method(toomicsBrowser, 'allow_images_on_page', () => actions.push('恢复图片')),
+      mock.method(toomicsBrowser, 'save_cookie', async () => {}),
+    ]
+    try {
+      await (new ToomicsAll('tc') as any).loadRankingPage(page)
+      assert.deepEqual(actions, ['禁图', 'https://toomics.com/', 'https://toomics.com/tc/webtoon/ranking'])
+    } finally {
+      mocks.forEach((method) => method.mock.restore())
+    }
+  })
+
+  test('Toomics 连载自动扫描禁图，人工等待打开时保留图片', async ({ assert }) => {
+    const actions: string[] = []
+    const task = new ToomicsDayUpdate('unit-image-policy')
+    const previousBrowser = toomicsBrowser.browser
+    toomicsBrowser.browser = { connected: true } as any
+    let manualOnNavigation = false
+    const mocks = [
+      mock.method(toomicsBrowser, 'get_cookie', async () => {}),
+      mock.method(toomicsBrowser, 'save_cookie', async () => {}),
+      mock.method(toomicsBrowser, 'block_images_on_page', () => actions.push('禁图')),
+      mock.method(toomicsBrowser, 'allow_images_on_page', () => actions.push('恢复图片')),
+      mock.method(toomicsBrowser, 'new_page', async () => ({
+        async goto() {
+          actions.push('打开连载列表')
+          task.waiting = manualOnNavigation
+        },
+        async reload() {
+          actions.push('刷新连载列表')
+          task.waiting = false
+        },
+        async waitForSelector() {},
+        async evaluate() { return [] },
+        async close() {},
+      })),
+    ]
+    try {
+      task.waiting = false
+      await assert.rejects(() => task.start(), /扫描结果为空/)
+      task.waiting = true
+      await assert.rejects(() => task.start(), /扫描结果为空/)
+      manualOnNavigation = true
+      await assert.rejects(() => task.start(), /扫描结果为空/)
+      assert.deepEqual(actions, [
+        '禁图', '打开连载列表',
+        '打开连载列表',
+        '禁图', '打开连载列表', '恢复图片', '刷新连载列表',
+      ])
+    } finally {
+      mocks.forEach((method) => method.mock.restore())
+      toomicsBrowser.browser = previousBrowser
+    }
   })
 
   test('new_page 遇到已断开的 Browser 引用时会重新启动并恢复 cookie', async ({ assert }) => {
@@ -184,6 +290,7 @@ test.group('browser lifecycle', () => {
     const request = {
       resourceType: () => 'image',
       url: () => url,
+      abort: async () => { actions.push('blocked') },
       continue: async () => { actions.push('network') },
       respond: async ({ body }: { body: Buffer }) => { actions.push(body.toString()) },
     }
@@ -206,6 +313,10 @@ test.group('browser lifecycle', () => {
       await cacheWrite
       await (toomicsBrowser as any).handleRequest(page, request)
       assert.deepEqual(actions, ['network', 'cover'])
+
+      toomicsBrowser.block_images_on_page(page as any)
+      await (toomicsBrowser as any).handleRequest(page, request)
+      assert.deepEqual(actions, ['network', 'cover', 'blocked'])
     } finally {
       releaseWrite.resolve()
       await cacheWrite

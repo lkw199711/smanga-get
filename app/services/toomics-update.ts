@@ -105,6 +105,8 @@ export default class ToomicsDayUpdate {
     // Step 2: 打开连载列表页（try/finally 确保 page 始终被关闭）
     const page = await toomicsBrowser.new_page()
     if (!page) return
+    const scanWithoutImages = !this.waiting
+    if (scanWithoutImages) toomicsBrowser.block_images_on_page(page)
 
     try {
       await page
@@ -118,6 +120,10 @@ export default class ToomicsDayUpdate {
       await toomicsBrowser.save_cookie()
 
       // Step 3: 人工等待轮询
+      if (this.waiting && scanWithoutImages) {
+        toomicsBrowser.allow_images_on_page(page)
+        await page.reload({ waitUntil: 'domcontentloaded', timeout: 60_000 }).catch(() => {})
+      }
       while (this.waiting) {
         await delay(3000)
         await toomicsBrowser.save_cookie()
@@ -204,7 +210,10 @@ export default class ToomicsDayUpdate {
         const url = 'https://toomics.com' + detailPath
 
         const id = Number(url.split('/').pop())
-        const cover = li.querySelector('img')?.getAttribute('src')
+        const image = li.querySelector('img')
+        const cover = ['data-src', 'data-original', 'src']
+          .map((attribute) => image?.getAttribute(attribute)?.trim())
+          .find((source) => source && !/^(?:data|blob):/i.test(source)) || ''
         const describe = li.querySelector('.text')?.innerHTML
         const audlt = /18\+/.test(li.innerHTML)
         const finsihed = /End/.test(li.innerHTML)
@@ -219,7 +228,7 @@ export default class ToomicsDayUpdate {
           url,
           id,
           cover,
-          covers: [cover],
+          covers: cover ? [cover] : [],
           describe,
           chapterCount: parseFloat(chapterCount) || 0,
           audlt,

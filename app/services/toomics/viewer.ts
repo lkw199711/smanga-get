@@ -7,15 +7,18 @@ export async function readToomicsViewerImages(page: Page): Promise<ViewerImage[]
     const doc = (globalThis as any).document
     const elements = doc.querySelectorAll('#viewer-img img[id^="set_image_"]')
     return Array.from(elements, (image: any) => {
-      const src = image.getAttribute('src') || ''
-      const source = !src || src.startsWith('data:image') ? image.getAttribute('data-src') : src
       let url = ''
-      if (source) {
+      for (const attribute of ['data-src', 'src']) {
+        const source = image.getAttribute(attribute)?.trim()
+        if (!source) continue
         try {
           const resolved = new URL(source, doc.baseURI)
-          if (resolved.protocol === 'https:' || resolved.protocol === 'http:') url = resolved.href
+          if (resolved.protocol === 'https:' || resolved.protocol === 'http:') {
+            url = resolved.href
+            break
+          }
         } catch {
-          // 页码仍有效，下载器会把无法解析的图片链接视为缺页。
+          // 损坏的懒加载地址仍可回退到已填写的 src。
         }
       }
       const index = image.id.slice('set_image_'.length)

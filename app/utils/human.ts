@@ -232,12 +232,14 @@ export async function randomMouseMove(page: any): Promise<void> {
  * @param durationMs 滚动持续时间（毫秒），到达底部后提前停止
  * @param scrollStep 滚动步长（像素），默认 800
  * @param scrollDelay 滚动间隔（毫秒），默认 400
+ * @param shouldStop 每步滚动后检查是否提前结束
  */
 export async function fastScroll(
   page: any,
   durationMs: number,
   scrollStep = 800,
-  scrollDelay = 400
+  scrollDelay = 400,
+  shouldStop?: () => Promise<boolean>
 ): Promise<void> {
   const startTime = Date.now()
   let lastScrollY = -1
@@ -248,6 +250,7 @@ export async function fastScroll(
 
     await page.mouse.wheel({ deltaY: step }).catch(() => {})
     await delay(delayMs)
+    if (shouldStop && (await shouldStop())) break
 
     // 检测是否到达底部
     const scrollY = await page.evaluate(() => (globalThis as any).window.scrollY).catch(() => lastScrollY)

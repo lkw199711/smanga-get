@@ -1,5 +1,5 @@
 import { delay, isTaskPauseError, write_log, TaskAbortError } from '#utils/index'
-import { humanScroll, randomMouseMove, fastScroll } from '#utils/human'
+import { randomMouseMove, fastScroll } from '#utils/human'
 import { toomicsBrowser } from '#api/browser'
 import {
   ChapterSourceError,
@@ -17,6 +17,12 @@ export interface ChapterInfo {
   url: string
   downloadPath: string
   doNotDownload?: boolean
+}
+
+class ImageResponseError extends Error {
+  constructor(readonly status: number) {
+    super(`HTTP ${status}`)
+  }
 }
 
 export class ToomicsChapterDownloader {
@@ -80,13 +86,19 @@ export class ToomicsChapterDownloader {
     const { onProgress, mangaUrl, scrollStep, scrollDelay, fastScrollDurationMs } = this.options
     const chapterPage = await toomicsBrowser.new_page()
     if (!chapterPage) throw new Error(`${chapterName} 无法创建章节页面`)
+    toomicsBrowser.block_images_on_page(chapterPage)
+    let imagePage: Page | undefined
     let keepPageForDebugging = false
 
     try {
       onProgress?.message(`正在下载章节: ${chapterName}`)
       const viewerUrl = `${url}/viewer/S`
       const response = await chapterPage
-        .goto(viewerUrl, { waitUntil: 'networkidle2', timeout: 60_000, referer: mangaUrl })
+        .goto(viewerUrl, {
+          waitUntil: cache ? 'domcontentloaded' : 'networkidle2',
+          timeout: 60_000,
+          referer: mangaUrl,
+        })
         .catch((error: unknown) => {
           const reason = error instanceof Error ? error.message : String(error)
           throw new ChapterSourceError(`${chapterName} 章节页打开失败，${reason}`, { cause: error })
@@ -116,27 +128,27 @@ export class ToomicsChapterDownloader {
         return { imageCount: 0, missingPages: [], failures: [] }
       }
 
-      // 首次下载通过阅读器触发懒加载，续传直接检查已缓存页和缺失页。
-      if (!(await cache.hasSavedImages())) await this.loadViewerImages(chapterPage)
-      const images = await readToomicsViewerImages(chapterPage)
-      const forbiddenImages = toomicsBrowser.image403Count
-      if (images.length > 10 && forbiddenImages > images.length * 0.5) {
-        const message = `[cookie] ${chapterName} 图片 403 占比过高 (${forbiddenImages}/${images.length})，判定 cookie 已过期`
-        try {
-          await toomicsBrowser.remove_saved_cookie()
-        } catch (error) {
-          write_log(`[cookie] 清除过期 cookie 文件失败: ${error}`)
+      let images: Awaited<ReturnType<typeof readToomicsViewerImages>> = []
+      const readImages = async () => {
+        images = await readToomicsViewerImages(chapterPage)
+        return hasCompleteToomicsImageList(images) && images.every((image) => image.url)
+      }
+      let hasAllLinks = await readImages()
+      if (!hasAllLinks) {
+        if (!images.length) await this.checkChapterAccess(chapterPage, viewerUrl, chapterName)
+        // 先给阅读器脚本时间填入链接，仍不完整时再逐步滚动。
+        const deadline = Date.now() + 1000
+        while (!hasAllLinks && Date.now() < deadline) {
+          await delay(100)
+          hasAllLinks = await readImages()
         }
-        throw Object.assign(new TaskAbortError(message), { debugPage: chapterPage })
+        if (!hasAllLinks) {
+          await fastScroll(chapterPage, fastScrollDurationMs, scrollStep, scrollDelay, readImages)
+        }
       }
       if (images.length === 0) {
-        await ToomicsBrowserSession.pauseIfMobileVerificationVisible(chapterPage, viewerUrl, chapterName)
-        if (/\/(?:login|signin)(?:\/|$|[?#])/i.test(chapterPage.url?.() ?? viewerUrl)) {
-          throw Object.assign(new TaskAbortError(`${chapterName} 章节页跳转到登录页`), {
-            debugPage: chapterPage,
-          })
-        }
-        throw new ChapterSourceError(`${chapterName} 章节页未返回任何图片`)
+        await this.checkChapterAccess(chapterPage, viewerUrl, chapterName)
+        throw new ChapterSourceError(`${chapterName} 章节页未返回任何图片链接`)
       }
       if (!hasCompleteToomicsImageList(images)) {
         throw new ChapterSourceError(`${chapterName} 章节图片页码不连续或缺少末页标记`)
@@ -146,68 +158,64 @@ export class ToomicsChapterDownloader {
       onProgress?.message(`正在保存 ${chapterName} 图片 (共 ${images.length} 张)`)
       const missingPages: number[] = []
       const failures: string[] = []
+      let requestedImages = 0
+      let forbiddenImages = 0
+      let savedImage = false
       for (const { index, url: imageUrl } of images) {
         if (await cache.hasImage(index)) continue
 
-        let buffer: Buffer | null = toomicsBrowser.buffs[imageUrl]
+        let buffer: Buffer | undefined
         let reason = '未找到原图链接'
-        if (imageUrl && (!buffer || buffer.length < minimumPageSize)) {
+        if (imageUrl) {
           try {
-            buffer = await this.downloadImageDirectly(imageUrl, url)
+            imagePage ??= await this.openImageTab()
+            requestedImages++
+            buffer = await this.downloadImageDirectly(imagePage, imageUrl, url)
             reason = `响应仅 ${buffer.length} 字节，低于 ${minimumPageSize} 字节`
           } catch (error) {
-            buffer = null
+            if (error instanceof ImageResponseError && error.status === 403) forbiddenImages++
             reason = error instanceof Error ? error.message : String(error)
           }
         }
         if (buffer && buffer.length >= minimumPageSize) {
           await cache.saveImage(index, buffer)
+          savedImage = true
         } else {
           missingPages.push(index + 1)
           failures.push(`第 ${index + 1} 页 ${reason}`)
         }
+      }
+      if (requestedImages > 10 && forbiddenImages > requestedImages * 0.5) {
+        const message = `[cookie] ${chapterName} 图片 403 占比过高 (${forbiddenImages}/${requestedImages})，判定 cookie 已过期`
+        await toomicsBrowser.remove_saved_cookie().catch((error) => {
+          write_log(`[cookie] 清除过期 cookie 文件失败: ${error}`)
+        })
+        throw Object.assign(new TaskAbortError(message), { debugPage: chapterPage })
+      }
+      if (savedImage) {
+        await toomicsBrowser.save_cookie(false).catch((error) => {
+          write_log(`[cookie] 保存原图页签 cookie 失败: ${error}`)
+        })
       }
       return { imageCount: images.length, missingPages, failures }
     } catch (error) {
       keepPageForDebugging = error instanceof TaskAbortError || isTaskPauseError(error)
       throw error
     } finally {
+      await imagePage?.close().catch(() => {})
       if (!keepPageForDebugging) await chapterPage.close().catch(() => {})
       toomicsBrowser.clear_buffs()
     }
   }
 
-  private async loadViewerImages(page: Page): Promise<void> {
-    await page.mouse.move(1000, 1000)
-    await humanScroll({
-      page,
-      scrollStep: this.options.scrollStep,
-      scrollDelay: this.options.scrollDelay,
-    })
-    await randomMouseMove(page)
-    await page
-      .waitForFunction(
-        () => {
-          const doc = (globalThis as any).document
-          const win = (globalThis as any).window
-          const images = doc.querySelectorAll('#viewer-img img.lazy')
-          for (const image of images) {
-            const rect = image.getBoundingClientRect()
-            if (rect.bottom > 0 && rect.top < win.innerHeight) {
-              const status = image.getAttribute('data-ll-status')
-              if (status === 'loaded' || status === 'error') continue
-              if (image.getAttribute('src')?.startsWith('data:image')) return false
-            }
-          }
-          return true
-        },
-        { timeout: 30_000 }
-      )
-      .catch(() => {})
+  private async checkChapterAccess(page: Page, viewerUrl: string, chapterName: string) {
+    await ToomicsBrowserSession.pauseIfMobileVerificationVisible(page, viewerUrl, chapterName)
+    if (/\/(?:login|signin)(?:\/|$|[?#])/i.test(page.url?.() ?? viewerUrl)) {
+      throw Object.assign(new TaskAbortError(`${chapterName} 章节页跳转到登录页`), { debugPage: page })
+    }
   }
 
-  /** 使用阅读页会话直接补抓浏览器缓冲区中缺失的图片。 */
-  private async downloadImageDirectly(imageUrl: string, referer: string): Promise<Buffer> {
+  private async openImageTab(): Promise<Page> {
     const page = await toomicsBrowser.new_page()
     if (!page) throw new Error('无法打开原图页签')
 
@@ -218,24 +226,27 @@ export class ToomicsChapterDownloader {
         'Sec-Fetch-Mode': 'no-cors',
         'Sec-Fetch-Site': 'same-site',
       })
-      const response = await page.goto(imageUrl, {
-        waitUntil: 'networkidle2',
-        timeout: 30_000,
-        referer,
-      })
-      if (!response) throw new Error('未收到图片响应')
-      if (!response.ok()) throw new Error(`HTTP ${response.status()}`)
-
-      const type = response.headers()['content-type']?.split(';')[0].trim().toLowerCase()
-      if (type && !type.startsWith('image/') && type !== 'application/octet-stream') {
-        throw new Error(`响应不是图片 (Content-Type: ${type})`)
-      }
-
-      const buffer = await response.buffer()
-      await toomicsBrowser.save_cookie(false)
-      return buffer
-    } finally {
+      return page
+    } catch (error) {
       await page.close().catch(() => {})
+      throw error
     }
+  }
+
+  /** 使用同一浏览器会话的独立页签，依次下载未缓存的原图。 */
+  private async downloadImageDirectly(page: Page, imageUrl: string, referer: string): Promise<Buffer> {
+    const response = await page.goto(imageUrl, {
+      waitUntil: 'load',
+      timeout: 30_000,
+      referer,
+    })
+    if (!response) throw new Error('未收到图片响应')
+    if (!response.ok()) throw new ImageResponseError(response.status())
+
+    const type = response.headers()['content-type']?.split(';')[0].trim().toLowerCase()
+    if (type && !type.startsWith('image/') && type !== 'application/octet-stream') {
+      throw new Error(`响应不是图片 (Content-Type: ${type})`)
+    }
+    return response.buffer()
   }
 }

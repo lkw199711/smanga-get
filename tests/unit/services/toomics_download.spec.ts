@@ -46,7 +46,7 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
   const legacyChapter = { name: 'Old chapter', url: 'https://toomics.example.test/tc/chapter/old' }
   const saveImageCount = (count: number) => writeChapterImageCount(metaFile, metadata, 'url', count)
   const readChapters = () => JSON.parse(fs.readFileSync(metaFile, 'utf-8')).chapters
-  const directRequests: string[] = []
+  const directRequests: { url: string; tab: number }[] = []
   const completed: string[] = []
   const firstPage = Buffer.alloc(300, 1)
   const lastPage = Buffer.alloc(300, 2)
@@ -54,43 +54,67 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
   let lastPageAvailable = false
   let signature = 1
   let viewerOpens = 0
+  let delayedLinkReady = false
+  let delayedLinkReads = 0
+  let createdTabs = 0
+  let scrolls = 0
+  let revealOnScroll = false
+  const blockedPages = new WeakSet<object>()
   const imageUrl = (page: number) =>
     `https://cdn.example.test/${page}.jpg?time=${signature}&code=${signature}&tri=${signature}`
 
   const saveCookie = mock.method(toomicsBrowser, 'save_cookie', async () => {})
+  const blockImages = mock.method(toomicsBrowser, 'block_images_on_page', (page: object) => {
+    blockedPages.add(page)
+  })
   const newPage = mock.method(toomicsBrowser, 'new_page', async () => ({
+    id: ++createdTabs,
     async evaluate(expression: () => unknown) {
       if (!expression.toString().includes('set_image_')) return 0
+      if (viewerOpens === 2 && delayedLinkReads++ === 0) {
+        setTimeout(() => {
+          delayedLinkReady = true
+        }, 10)
+      }
       const pages = [{ index: 0, url: imageUrl(0), isLast: false }]
-      if (!listTruncated) pages.push({ index: 1, url: imageUrl(1), isLast: true })
+      const lastUrl = viewerOpens === 2 && !delayedLinkReady ? '' : imageUrl(1)
+      if (!listTruncated) pages.push({ index: 1, url: lastUrl, isLast: true })
       return pages
     },
-    async goto(url: string) {
+    async goto(this: { id: number }, url: string, options: { waitUntil: string }) {
       if (url.endsWith('/viewer/S')) {
+        assert.isTrue(blockedPages.has(this))
+        assert.equal(options.waitUntil, 'domcontentloaded')
         viewerOpens++
-        if (viewerOpens === 1) toomicsBrowser.buffs[imageUrl(0)] = firstPage
+        if (viewerOpens === 1) toomicsBrowser.buffs[imageUrl(0)] = Buffer.alloc(300, 9)
         return { ok: (): boolean => true }
       }
-      directRequests.push(url)
+      assert.isFalse(blockedPages.has(this))
+      directRequests.push({ url, tab: this.id })
+      const first = url === imageUrl(0)
       return {
         ok: (): boolean => true,
-        headers: () => ({ 'content-type': lastPageAvailable ? 'image/jpeg' : 'text/html' }),
-        buffer: async () => lastPage,
+        headers: () => ({ 'content-type': first || lastPageAvailable ? 'image/jpeg' : 'text/html' }),
+        buffer: async () => first ? firstPage : lastPage,
       }
     },
-    async waitForFunction() {},
     async setExtraHTTPHeaders() {},
     async close() {},
-    mouse: { async move() {}, async wheel() {} },
+    mouse: {
+      async wheel() {
+        scrolls++
+        if (revealOnScroll) listTruncated = false
+      },
+    },
   }))
-  const newDownloader = () =>
+  const newDownloader = (fastScrollDurationMs = 0) =>
     new ToomicsChapterDownloader({
       archiveRoot,
       maxRetry: 1,
       mangaUrl: 'https://toomics.example.test/tc/series/1',
       scrollStep: 400,
       scrollDelay: 0,
-      fastScrollDurationMs: 0,
+      fastScrollDurationMs,
       onProgress: { report: (message) => completed.push(message), message() {} },
     })
 
@@ -119,7 +143,10 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
       await newDownloader().downloadChapter(chapter, saveImageCount)
     }, /第 2 页 响应不是图片/)
     assert.deepEqual(readChapters(), [legacyChapter, metadata])
-    assert.deepEqual(directRequests, [imageUrl(1), imageUrl(1)])
+    assert.deepEqual(directRequests.map(({ url }) => url), [imageUrl(0), imageUrl(1), imageUrl(1)])
+    assert.equal(directRequests[0].tab, directRequests[1].tab)
+    assert.isAtLeast(delayedLinkReads, 2)
+    assert.equal(scrolls, 0)
     assert.deepEqual(completed, [])
     assert.equal(fs.readFileSync(path.join(chapter.downloadPath, '00000.jpg'), 'utf-8'), 'previous original')
     assert.isTrue(hasChapterRepair(chapter.downloadPath))
@@ -134,12 +161,13 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     }, /缺少末页标记/)
     assert.deepEqual(fs.readdirSync(path.join(cacheFolder, 'images')), ['00000.jpg'])
 
-    listTruncated = false
+    revealOnScroll = true
     lastPageAvailable = true
     signature++
-    await newDownloader().downloadChapter(chapter, saveImageCount)
-    assert.lengthOf(directRequests, 3)
-    assert.equal(directRequests[2], imageUrl(1))
+    await newDownloader(500).downloadChapter(chapter, saveImageCount)
+    assert.equal(scrolls, 1)
+    assert.lengthOf(directRequests, 4)
+    assert.equal(directRequests[3].url, imageUrl(1))
     assert.deepEqual(completed, ['Chapter 1 下载完成'])
     assert.deepEqual(readChapters(), [legacyChapter, { ...metadata, imageCount: 2 }])
     assert.deepEqual(fs.readdirSync(chapter.downloadPath).sort(), ['00000.jpg', '00001.jpg'])
@@ -153,8 +181,9 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     assert.isFalse(await hasToomicsChapterUpdate(mangaFolder, compressFolder, 1))
   } finally {
     newPage.mock.restore()
+    blockImages.mock.restore()
     saveCookie.mock.restore()
     toomicsBrowser.clear_buffs()
     fs.rmSync(root, { recursive: true, force: true })
   }
-})
+}).timeout(10000)

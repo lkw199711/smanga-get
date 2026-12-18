@@ -1,8 +1,7 @@
 /**
  * Toomics 全站漫画扫描器
  *
- * 功能：访问 Toomics 排行榜页面，通过人类化滚动触发懒加载，
- *       抓取全站漫画列表（名称、封面、简介、章节数等），
+ * 功能：禁图读取 Toomics 排行榜中漫画的名称、封面链接、简介和章节数，
  *       将漫画保存到 SQLite 目录，并缓存封面图片到本地磁盘。
  *
  * 数据流向：
@@ -14,13 +13,14 @@
 import { toomicsBrowser, toomicsBrowserNoUser, UseBrowser } from '#api/browser'
 import fs from 'fs'
 import path from 'node:path'
-import { delay, get_config, dataRoot, write_log } from '#utils/index'
-import { ignoreMissingFile, pathExists, writeFileAtomically } from '#utils/async-file'
-import { humanScroll } from '#utils/human'
+import { get_config, dataRoot, write_log } from '#utils/index'
+import { ignoreMissingFile, pathExists } from '#utils/async-file'
+import { fastScroll } from '#utils/human'
 import { toomicsCoverFile } from '#services/source-manga-catalog'
 import { publishToomicsScan } from '#services/toomics-catalog-scan'
 import { positiveMangaId } from '#utils/source-manga-identity'
 import type { Page } from 'rebrowser-puppeteer'
+import { saveToomicsMetadataImages, toomicsImageUrl } from './toomics/metadata-images.js'
 
 /** 从排行榜页面解析出的单部漫画信息 */
 interface MangaInfo {
@@ -62,10 +62,9 @@ export default class ToomicsAll {
    * 步骤：
    *   1. 初始化浏览器并加载 cookie
    *   2. 打开排行榜页面，切换成人模式
-   *   3. 人类化滚动触发懒加载，等待所有图片渲染
-   *   4. 从 DOM 中提取漫画列表
+   *   3. 从 DOM 提取漫画列表和封面链接，必要时禁图滚动补齐列表
    *   5. 保存原始快照
-   *   6. 将封面图片从浏览器内存 buffer 写入磁盘
+   *   6. 下载缺失或更换地址的封面
    *   7. 更新 SQLite 漫画目录，并按原有条件加入下载队列
    */
   async start() {
@@ -87,6 +86,7 @@ export default class ToomicsAll {
           write_log('[toomics all] 当日快照为空（上次扫描失败），删除并重新扫描')
         } else {
           mangas.sort(() => Math.random() - 0.5)
+          await this.saveCovers(mangas)
           await publishToomicsScan(mangas, this.langTag, (await fs.promises.stat(snapshotFile)).mtime.toISOString(), this.coverPath)
           write_log(`[toomics all] 使用当日快照，${mangas.length} 部漫画（跳过浏览器扫描）`)
           return
@@ -111,40 +111,17 @@ export default class ToomicsAll {
     try {
       await this.loadRankingPage(page)
 
-      // Step 3: 人类化滚动，触发图片懒加载
-      console.log('开始滚动页面,等待加载图片')
-      await page.mouse.move(1000, 1000)
-      await humanScroll({
-        page,
-        scrollStep: this.scrollStep,
-        scrollDelay: this.scrollDelay,
-      })
-
-      await page
-        .waitForFunction(
-          () => {
-            const doc = (globalThis as any).document
-            const imgs = doc.querySelectorAll('.list_wrap img.lazy')
-            // 无 .lazy 图片说明已全部加载完成
-            if (imgs.length === 0) return true
-            const winHeight = (globalThis as any).window.innerHeight
-            for (const img of imgs) {
-              const rect = img.getBoundingClientRect()
-              if (rect.bottom > 0 && rect.top < winHeight) {
-                if (img.getAttribute('data-ll-status') === 'loaded') continue
-                const src = img.getAttribute('src')
-                if (!src || src.startsWith('data:image')) return false
-              }
-            }
-            return true
-          },
-          { timeout: 30000 }
-        )
-        .catch(() => {})
-      await delay(2000)
-
-      // Step 4: 从页面 DOM 中提取所有漫画信息
-      const mangas = await this.extractMangaList(page)
+      let mangas = await this.extractMangaList(page)
+      const previousCount = await this.previousRankingCount(snapshotDir, snapshotFile)
+      if (!previousCount || mangas.length < previousCount || mangas.some(({ cover }) => !cover)) {
+        await fastScroll(page, 20_000, this.scrollStep, this.scrollDelay)
+        const afterScroll = await this.extractMangaList(page)
+        const merged = new Map(mangas.map((manga) => [manga.id, manga]))
+        for (const manga of afterScroll) {
+          if (manga.cover || !merged.get(manga.id)?.cover) merged.set(manga.id, manga)
+        }
+        mangas = [...merged.values()]
+      }
 
       // 扫描结果为空必定是页面加载失败（如 cookie 过期、网络异常等），
       // 不应写入快照，应直接抛错让任务调度层处理重试
@@ -188,6 +165,7 @@ export default class ToomicsAll {
     const referer = `https://toomics.com/${this.langTag}/`
 
     // 先访问首页，建立可信的浏览会话，再跳转到排行榜
+    this.browser.block_images_on_page(page)
     await page
       .goto('https://toomics.com/', { waitUntil: 'networkidle2' })
       .catch(() => {})
@@ -196,20 +174,16 @@ export default class ToomicsAll {
       .goto(rankingUrl, { waitUntil: 'networkidle2', referer })
       .catch(() => {})
 
-    // 等待漫画列表容器渲染完成
-    await page.waitForSelector('.list_wrap').catch(() => {})
-    await page.waitForNavigation({ waitUntil: 'networkidle0' }).catch(() => {})
-
     // 切换成人模式：调用站点全局对象 Base.setDisplay('A', path)
-    await page
-      .evaluate(() => {
+    await Promise.all([
+      page.waitForNavigation({ waitUntil: 'domcontentloaded', timeout: 5000 }).catch(() => {}),
+      page.evaluate(() => {
         const Base = (globalThis as any).Base
         const location = (globalThis as any).location
         Base.setDisplay('A', location.pathname)
-      })
-      .catch(() => {})
-
-    await page.waitForNavigation({ waitUntil: 'networkidle0' }).catch(() => {})
+      }).catch(() => {}),
+    ])
+    await page.waitForSelector('.list_wrap li h4').catch(() => {})
 
     // 保存 cookie，供后续下载任务复用（避免重复登录）
     await this.browser.save_cookie()
@@ -234,16 +208,19 @@ export default class ToomicsAll {
    *   </div>
    */
   private async extractMangaList(page: Page): Promise<MangaInfo[]> {
-    return await page.evaluate(() => {
+    const rows = await page.evaluate(() => {
       const doc = (globalThis as any).document
 
       const lis = doc.querySelectorAll('.list_wrap li')
-      return Array.from(lis).map((li: any): MangaInfo => {
+      return Array.from(lis).map((li: any) => {
         const website = 'toomics'
         const name = li.querySelector('h4')?.innerText.trim()
-        const url = 'https://toomics.com' + li.querySelector('a')?.getAttribute('href')
-        const id = Number(url.split('/').pop())
-        const cover = li.querySelector('img')?.getAttribute('src')
+        const url = li.querySelector('a[href]')?.href || ''
+        const id = Number(url.match(/(?:\/|toon-)(\d+)\/?(?:[?#].*)?$/)?.[1])
+        const image = li.querySelector('img')
+        const sources = ['data-src', 'data-original', 'src', 'data-srcset', 'srcset'].map((attribute) =>
+          image?.getAttribute(attribute)?.trim().split(/\s+|,\s+/)[0] as string | undefined
+        )
         const describe = li.querySelector('.text')?.innerHTML
         // 检测页面中的成人标记（18+ 图标或文字）
         const audlt = /18\+/.test(li.innerHTML)
@@ -258,8 +235,7 @@ export default class ToomicsAll {
           name,
           url,
           id,
-          cover,
-          covers: [cover],
+          sources,
           describe,
           chapterCount: parseFloat(chapterCount) || 0,
           audlt,
@@ -267,31 +243,36 @@ export default class ToomicsAll {
         }
       })
     })
+    const referer = `https://toomics.com/${this.langTag}/webtoon/ranking`
+    return rows.filter(({ id, name }) => positiveMangaId(id) && name).map(({ sources, ...manga }) => {
+      const cover = sources.map((source) => toomicsImageUrl(source, referer)).find(Boolean) || ''
+      return { ...manga, cover, covers: cover ? [cover] : [] }
+    })
   }
 
-  /**
-   * 将浏览器内存 buffer 中的封面图片写入磁盘缓存
-   *
-   * 按语言和封面 URL 区分缓存，避免同编号的不同语言作品共用封面。
-   *
-   * 跳过条件：
-   *   - 文件已存在（增量下载，避免重复写入）
-   *   - buffer 不存在或体积过小（< 250 字节，可能是占位图或加载失败）
-   */
-  private async saveCovers(mangas: MangaInfo[]) {
-    for (const manga of mangas) {
-      const id = positiveMangaId(manga.id)
-      const coverPath = id && manga.cover && toomicsCoverFile(this.coverPath, this.langTag, id, manga.cover)
-      if (!coverPath || await fs.promises.stat(coverPath).catch(ignoreMissingFile)) continue
-
-      const buffer = this.browser.buffs[manga.cover]
-      // buffer 体积 > 250 字节才视为有效图片（排除占位图/1x1 像素图）
-      if (buffer && buffer.length > 250) {
-        await fs.promises.mkdir(path.dirname(coverPath), { recursive: true })
-        await writeFileAtomically(coverPath, buffer)
-      } else {
-        console.error('没有找到图片', manga.cover)
-      }
+  private async previousRankingCount(directory: string, today: string) {
+    const files = await fs.promises.readdir(directory).catch(ignoreMissingFile) ?? []
+    const previous = files.sort().reverse().find((file) =>
+      file.endsWith(`-${this.langTag}-all.json`) && file !== path.basename(today)
+    )
+    if (!previous) return 0
+    try {
+      const snapshot = JSON.parse(await fs.promises.readFile(path.join(directory, previous), 'utf8'))
+      return Array.isArray(snapshot.mangas) ? snapshot.mangas.length : 0
+    } catch {
+      return 0
     }
+  }
+
+  private async saveCovers(mangas: MangaInfo[]) {
+    const referer = `https://toomics.com/${this.langTag}/webtoon/ranking`
+    const images = mangas.flatMap((manga) => {
+      const id = positiveMangaId(manga.id)
+      const url = toomicsImageUrl(manga.cover, referer)
+      const file = id && url && toomicsCoverFile(this.coverPath, this.langTag, id, url)
+      return file ? [{ file, url, current: true }] : []
+    })
+    const result = await saveToomicsMetadataImages(this.browser, images, referer)
+    write_log(`[toomics all] 封面缓存 ${result.local}，HTTP ${result.http}，页签 ${result.browser}，待补 ${result.failed}`)
   }
 }
