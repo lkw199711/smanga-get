@@ -35,6 +35,9 @@
     "scrollStep": 400,
     "scrollDelay": 500,
     "maxRetry": 7,
+    "imageRequestDelayMinMs": 1000,
+    "imageRequestDelayMaxMs": 2000,
+    "imageRequestTimeoutMs": 30000,
     "latestSyncCloud": 1765017319232
   },
   "toomics-sc": {

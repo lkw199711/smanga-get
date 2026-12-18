@@ -1,5 +1,5 @@
 import { delay, isTaskPauseError, write_log, TaskAbortError } from '#utils/index'
-import { randomMouseMove, fastScroll } from '#utils/human'
+import { randomMouseMove, fastScroll, randomDelay } from '#utils/human'
 import { toomicsBrowser } from '#api/browser'
 import {
   ChapterSourceError,
@@ -25,7 +25,21 @@ class ImageResponseError extends Error {
   }
 }
 
+function readMilliseconds(value: unknown, fallback: number, minimum = 0): number {
+  return typeof value === 'number' &&
+    Number.isInteger(value) &&
+    value >= minimum &&
+    value <= 2_147_483_647
+    ? value
+    : fallback
+}
+
+const defaultImageDelay = [1000, 2000] as const
+
 export class ToomicsChapterDownloader {
+  private readonly imageDelay: readonly [number, number]
+  private readonly imageTimeout: number
+
   constructor(
     private options: {
       mangaUrl: string
@@ -34,9 +48,20 @@ export class ToomicsChapterDownloader {
       maxRetry: number
       fastScrollDurationMs: number
       archiveRoot?: string
+      imageRequestConfig?: {
+        imageRequestDelayMinMs?: number
+        imageRequestDelayMaxMs?: number
+        imageRequestTimeoutMs?: number
+      }
       onProgress?: { report: (message: string) => void; message: (message: string) => void }
     }
-  ) {}
+  ) {
+    const { imageRequestConfig } = options
+    const delayMin = readMilliseconds(imageRequestConfig?.imageRequestDelayMinMs, defaultImageDelay[0])
+    const delayMax = readMilliseconds(imageRequestConfig?.imageRequestDelayMaxMs, defaultImageDelay[1])
+    this.imageDelay = delayMin <= delayMax ? [delayMin, delayMax] : defaultImageDelay
+    this.imageTimeout = readMilliseconds(imageRequestConfig?.imageRequestTimeoutMs, 30_000, 1)
+  }
 
   async downloadChapter(
     chapter: ChapterInfo,
@@ -235,9 +260,11 @@ export class ToomicsChapterDownloader {
 
   /** 使用同一浏览器会话的独立页签，依次下载未缓存的原图。 */
   private async downloadImageDirectly(page: Page, imageUrl: string, referer: string): Promise<Buffer> {
+    const [delayMin, delayMax] = this.imageDelay
+    if (delayMax > 0) await randomDelay(delayMin, delayMax)
     const response = await page.goto(imageUrl, {
       waitUntil: 'load',
-      timeout: 30_000,
+      timeout: this.imageTimeout,
       referer,
     })
     if (!response) throw new Error('未收到图片响应')

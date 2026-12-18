@@ -59,6 +59,7 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
   let createdTabs = 0
   let scrolls = 0
   let revealOnScroll = false
+  let lastNavigationAt = 0
   const blockedPages = new WeakSet<object>()
   const imageUrl = (page: number) =>
     `https://cdn.example.test/${page}.jpg?time=${signature}&code=${signature}&tri=${signature}`
@@ -82,6 +83,9 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
       return pages
     },
     async goto(this: { id: number }, url: string, options: { waitUntil: string }) {
+      const startedAt = performance.now()
+      const sinceLastNavigation = startedAt - lastNavigationAt
+      lastNavigationAt = startedAt
       if (url.endsWith('/viewer/S')) {
         assert.isTrue(blockedPages.has(this))
         assert.equal(options.waitUntil, 'domcontentloaded')
@@ -90,6 +94,7 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
         return { ok: (): boolean => true }
       }
       assert.isFalse(blockedPages.has(this))
+      assert.isAtLeast(sinceLastNavigation, 990)
       directRequests.push({ url, tab: this.id })
       const first = url === imageUrl(0)
       return {
@@ -186,4 +191,4 @@ test('Toomics retries a missing last page, resumes cached pages, and publishes o
     toomicsBrowser.clear_buffs()
     fs.rmSync(root, { recursive: true, force: true })
   }
-}).timeout(10000)
+}).timeout(20000)

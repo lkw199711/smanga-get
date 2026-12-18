@@ -134,8 +134,9 @@ export default class Toomics {
     this.params = params
     if (onProgress) this.onProgress = onProgress
 
-    // 读取反爬共享配置
-    this.antiBotConfig = get_config('toomics') || {}
+    // 各语言任务共用 Toomics 主配置。
+    const sharedConfig = get_config('toomics') || {}
+    this.antiBotConfig = sharedConfig
     this.e2eFastMode = Boolean(config?.e2eFastMode || this.antiBotConfig?.e2eFastMode)
 
     // 初始化子模块
@@ -152,6 +153,7 @@ export default class Toomics {
       scrollStep: this.scrollStep,
       scrollDelay: this.scrollDelay,
       maxRetry: this.maxRetry,
+      imageRequestConfig: sharedConfig,
       fastScrollDurationMs: this.antiBotConfig?.homePageScrollMin
         ? randomInt(this.antiBotConfig.homePageScrollMin, this.antiBotConfig.homePageScrollMax)
         : 20000,
