@@ -430,9 +430,10 @@ export async function auditChapterImages(
       ) {
         throw new Error('扫描对象已变化或位于配置目录之外')
       }
+      const smallLastPageNumber = site === 'toomics' && typeof expected === 'number' ? expected : undefined
       const files = artifact.archive && before.size === 0
         ? []
-        : await readChapterPageFiles(artifact.file, artifact.archive)
+        : await readChapterPageFiles(artifact.file, artifact.archive, smallLastPageNumber)
       const result = comparePages(site, files, expected, artifact.archive)
       const hasMissingPages = result.missing.length > 0
       const checkImageSize = hasSmallChapterPage(files)
@@ -521,7 +522,7 @@ export async function auditChapterImages(
         try {
           if (typeof source === 'string') await zip_directory(source, temporary)
           else await zipFiles(source, temporary)
-          const rebuiltFiles = await readChapterPageFiles(temporary, true)
+          const rebuiltFiles = await readChapterPageFiles(temporary, true, smallLastPageNumber)
           const rebuilt = comparePages(site, rebuiltFiles, expected, true)
           if (
             rebuilt.missing.length ||

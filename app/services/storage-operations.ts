@@ -29,6 +29,7 @@ export type ChapterArchiveOptions = {
   archiveRoot?: string
   organizedRoot?: string
   numbered?: boolean
+  validateSmallLastPage?: boolean
   gentleman?: boolean
 }
 

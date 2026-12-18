@@ -5,9 +5,7 @@ import { ignoreMissingFile } from '#utils/async-file'
 import { publishChapterWithArchives } from '../chapter-archive-repair.js'
 import { chapterStorage, storage } from '#services/storage-client'
 import type { ChapterImageCountUpdate } from '#services/storage-operations'
-import { minimumPageSize } from '../chapter-page-audit.js'
-
-export { minimumPageSize } from '../chapter-page-audit.js'
+import { isCompleteSmallChapterImage, minimumPageSize } from '../chapter-page-audit.js'
 
 type ImageManifest = { chapterUrl: string; imageKeys: string[] }
 
@@ -65,9 +63,14 @@ export class ToomicsChapterCache {
     await fs.rename(temporaryPath, this.manifestPath)
   }
 
-  async hasImage(index: number): Promise<boolean> {
-    const file = await fs.stat(this.imagePath(index)).catch(ignoreMissingFile)
-    return Boolean(file?.isFile() && file.size >= minimumPageSize)
+  async hasImage(index: number, isLast: boolean): Promise<boolean> {
+    const filename = this.imagePath(index)
+    const file = await fs.stat(filename).catch(ignoreMissingFile)
+    if (!file?.isFile() || !file.size) return false
+    if (file.size >= minimumPageSize) return true
+    if (!isLast) return false
+    const buffer = await fs.readFile(filename).catch(ignoreMissingFile)
+    return buffer !== undefined && isCompleteSmallChapterImage(buffer)
   }
 
   async saveImage(index: number, buffer: Buffer): Promise<void> {
@@ -77,7 +80,7 @@ export class ToomicsChapterCache {
   }
 
   async publish(imageCount: number, metadata?: ChapterImageCountUpdate | (() => void), archiveRoot?: string): Promise<void> {
-    const options = { archiveRoot, numbered: true }
+    const options = { archiveRoot, numbered: true, validateSmallLastPage: true }
     if (typeof metadata === 'function') {
       await publishChapterWithArchives(this.imagesFolder, this.chapterPath, imageCount, metadata, options)
     } else {

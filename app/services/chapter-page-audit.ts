@@ -7,14 +7,36 @@ import { isImageFile } from '../utils/manga-image-names.mjs'
 
 export const minimumPageSize = 250
 
-export type PageFile = { name: string; size: number }
+export type PageFile = { name: string; size: number; validSmallLastPage?: boolean }
+
+export async function isCompleteSmallChapterImage(buffer: Buffer): Promise<boolean> {
+  if (!buffer.length || buffer.length >= minimumPageSize) return false
+  try {
+    const { default: sharp } = await import('sharp')
+    const image = sharp(buffer, { failOn: 'warning', limitInputPixels: 16_000_000, animated: true })
+    const { format } = await image.metadata()
+    // Some decoders can still return pixels when the file terminator is missing.
+    if (format === 'jpeg' && buffer.readUInt16BE(buffer.length - 2) !== 0xffd9) return false
+    if (format === 'png' && !buffer.subarray(-12).equals(Buffer.from('0000000049454e44ae426082', 'hex'))) return false
+    if (format === 'webp' && buffer.readUInt32LE(4) + 8 !== buffer.length) return false
+    if (format === 'gif' && buffer.at(-1) !== 0x3b) return false
+    await image.raw().toBuffer()
+    return true
+  } catch {
+    return false
+  }
+}
+
+function isSmallChapterPage(file: PageFile): boolean {
+  return file.size < minimumPageSize && !file.validSmallLastPage
+}
 
 export function hasNonEmptyChapterPage(files: PageFile[]): boolean {
   return files.some(({ name, size }) => size > 0 && !isGentlemanNamedCover(name))
 }
 
 export function hasSmallChapterPage(files: PageFile[]): boolean {
-  return files.some(({ name, size }) => size > 0 && size < minimumPageSize && !isGentlemanNamedCover(name))
+  return files.some((file) => file.size > 0 && isSmallChapterPage(file) && !isGentlemanNamedCover(file.name))
 }
 
 type PageRange = [firstPage: number, lastPage: number]
@@ -50,12 +72,13 @@ export function checkNumberedPageFiles(
   const smallPages = new Set<number>()
   const nonEmptyPages = new Set<number>()
 
-  for (const { name, size } of files) {
+  for (const file of files) {
+    const { name, size } = file
     const index = getPageFileNumber(name)
     if (index === undefined) continue
     const page = index + 1
     if (pages.has(page)) duplicates.add(page)
-    if (size < minimumPageSize) smallPages.add(page)
+    if (isSmallChapterPage(file)) smallPages.add(page)
     if (size > 0) nonEmptyPages.add(page)
     pages.add(page)
   }
@@ -98,7 +121,7 @@ export function inspectPageFiles(files: PageFile[]) {
     if (file.size === 0) empty.set(name, file.name)
     else {
       nonEmpty.add(name)
-      if (file.size < minimumPageSize) small.add(file.name)
+      if (isSmallChapterPage(file)) small.add(file.name)
     }
   }
   return {
@@ -155,8 +178,13 @@ export function findGentlemanPageGaps(files: PageFile[]): { details: string[]; c
 
 export async function readChapterPageFiles(
   chapterPath: string,
-  archive: boolean
+  archive: boolean,
+  smallLastPageNumber?: number
 ): Promise<PageFile[]> {
+  const shouldValidate = ({ name, size }: PageFile) =>
+    smallLastPageNumber !== undefined && size > 0 && size < minimumPageSize &&
+    getPageFileNumber(name) === smallLastPageNumber - 1
+
   if (archive) {
     const streams: { reader: ReadStream; closed: Promise<void> }[] = []
     try {
@@ -172,16 +200,31 @@ export async function readChapterPageFiles(
           return reader
         },
       })
-      return files
+      const entries = files
         .filter((file) => file.type === 'File' && isImageFile(file.path))
         .filter(
           (file) =>
             !file.path.split(/[\\/]/).some((part) => part.startsWith('.') || part === '__MACOSX')
         )
-        .map((file) => ({
+      const pages: PageFile[] = []
+      for (const file of entries) {
+        const page: PageFile = {
           name: path.posix.basename(file.path.replace(/\\/g, '/')),
           size: file.uncompressedSize,
-        }))
+        }
+        if (shouldValidate(page)) {
+          const chunks: Buffer[] = []
+          let size = 0
+          for await (const chunk of file.stream()) {
+            size += chunk.length
+            if (size > page.size) break
+            chunks.push(chunk)
+          }
+          page.validSmallLastPage = size === page.size && await isCompleteSmallChapterImage(Buffer.concat(chunks))
+        }
+        pages.push(page)
+      }
+      return pages
     } finally {
       // 目录读取完成后归档可能立即被替换，Windows 要求先关闭所有读句柄。
       for (const { reader } of streams) reader.destroy()
@@ -192,8 +235,11 @@ export async function readChapterPageFiles(
   const files: PageFile[] = []
   for (const entry of await fs.readdir(chapterPath, { withFileTypes: true })) {
     if (!entry.isFile() || entry.name.startsWith('.') || !isImageFile(entry.name)) continue
-    const stat = await fs.stat(path.join(chapterPath, entry.name))
-    files.push({ name: entry.name, size: stat.size })
+    const file = path.join(chapterPath, entry.name)
+    const stat = await fs.stat(file)
+    const page: PageFile = { name: entry.name, size: stat.size }
+    if (shouldValidate(page)) page.validSmallLastPage = await isCompleteSmallChapterImage(await fs.readFile(file))
+    files.push(page)
   }
   return files
 }

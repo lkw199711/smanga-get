@@ -8,7 +8,8 @@ import {
 } from '#utils/chapter-repair'
 import type { Page } from 'rebrowser-puppeteer'
 import type { ChapterImageCountUpdate } from '#services/storage-operations'
-import { minimumPageSize, ToomicsChapterCache } from './chapter-cache.js'
+import { isCompleteSmallChapterImage, minimumPageSize } from '../chapter-page-audit.js'
+import { ToomicsChapterCache } from './chapter-cache.js'
 import { hasCompleteToomicsImageList, readToomicsViewerImages } from './viewer.js'
 import { ToomicsBrowserSession } from './browser-session.js'
 
@@ -186,8 +187,8 @@ export class ToomicsChapterDownloader {
       let requestedImages = 0
       let forbiddenImages = 0
       let savedImage = false
-      for (const { index, url: imageUrl } of images) {
-        if (await cache.hasImage(index)) continue
+      for (const { index, url: imageUrl, isLast } of images) {
+        if (await cache.hasImage(index, isLast)) continue
 
         let buffer: Buffer | undefined
         let reason = '未找到原图链接'
@@ -196,19 +197,23 @@ export class ToomicsChapterDownloader {
             imagePage ??= await this.openImageTab()
             requestedImages++
             buffer = await this.downloadImageDirectly(imagePage, imageUrl, url)
-            reason = `响应仅 ${buffer.length} 字节，低于 ${minimumPageSize} 字节`
           } catch (error) {
             if (error instanceof ImageResponseError && error.status === 403) forbiddenImages++
             reason = error instanceof Error ? error.message : String(error)
           }
         }
-        if (buffer && buffer.length >= minimumPageSize) {
-          await cache.saveImage(index, buffer)
-          savedImage = true
-        } else {
-          missingPages.push(index + 1)
-          failures.push(`第 ${index + 1} 页 ${reason}`)
+        if (buffer) {
+          if (buffer.length >= minimumPageSize || (isLast && await isCompleteSmallChapterImage(buffer))) {
+            await cache.saveImage(index, buffer)
+            savedImage = true
+            continue
+          }
+          reason = isLast
+            ? `末页响应仅 ${buffer.length} 字节，图片不完整或无法解码`
+            : `响应仅 ${buffer.length} 字节，低于 ${minimumPageSize} 字节`
         }
+        missingPages.push(index + 1)
+        failures.push(`第 ${index + 1} 页 ${reason}`)
       }
       if (requestedImages > 10 && forbiddenImages > requestedImages * 0.5) {
         const message = `[cookie] ${chapterName} 图片 403 占比过高 (${forbiddenImages}/${requestedImages})，判定 cookie 已过期`

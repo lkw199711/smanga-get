@@ -33,8 +33,10 @@ export default class SubscribesController {
 
     async issues({ request }: HttpContext) {
         const site = request.input('site')
-        const key = request.input('key')
-        if (!isDashboardSite(site) || typeof key !== 'string') return { code: 400, message: '漫画参数无效' }
+        // Book keys can contain commas, which AdonisJS parses as array separators.
+        const keys = new URLSearchParams(request.parsedUrl.query ?? '').getAll('key')
+        const [key] = keys
+        if (!isDashboardSite(site) || keys.length !== 1 || !key) return { code: 400, message: '漫画参数无效' }
         const data = await getSubscriptionIssues(site, key)
         if (!data) return { code: 404, message: '漫画记录已更新，请刷新列表' }
         return { code: 200, data }

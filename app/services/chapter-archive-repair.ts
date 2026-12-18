@@ -29,11 +29,13 @@ export async function publishChapterWithArchives(
     archiveRoot?: string
     organizedRoot?: string
     numbered?: boolean
+    validateSmallLastPage?: boolean
     project?: (archive: RepairArchive) => Map<string, string> | Promise<Map<string, string>>
   }
 ) {
   const checkImageSize = chapterRepairChecksImageSize(chapterPath)
-  if (checkImageSize && hasSmallChapterPage(await readChapterPageFiles(staged, false))) {
+  const smallLastPageNumber = options?.validateSmallLastPage ? imageCount : undefined
+  if (checkImageSize && hasSmallChapterPage(await readChapterPageFiles(staged, false, smallLastPageNumber))) {
     throw new ChapterSourceError(`修复后的章节仍含体积异常的图片: ${chapterPath}`)
   }
   const archives = chapterRepairArchives(chapterPath)
@@ -70,7 +72,7 @@ export async function publishChapterWithArchives(
         await zipFiles(new Map(images.map(({ name }) => [name, path.join(staged, name)])), temporary)
       }
 
-      const files = await readChapterPageFiles(temporary, true)
+      const files = await readChapterPageFiles(temporary, true, smallLastPageNumber)
       if (checkImageSize && hasSmallChapterPage(files)) {
         throw new ChapterSourceError(`新 ZIP 仍含体积异常的章节图片: ${target}`)
       }

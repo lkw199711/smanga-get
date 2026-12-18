@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { mock } from 'node:test'
+import { HttpContextFactory, RequestFactory } from '@adonisjs/core/factories/http'
 import { test } from '@japa/runner'
 import { subscribe_read, subscribe_write } from '#api/subsribe'
 import { mangaTask } from '#api/task'
@@ -50,7 +51,12 @@ test('subscription dashboard displays the three sources and queues only the sele
     }
 
     const values = { site: 'toomics', key: book.key }
-    const issues = await controller.issues(request(values))
+    // The web UI's query serializer leaves commas in the book key unescaped.
+    const query = new URLSearchParams(values).toString().replaceAll('%2C', ',')
+    const issueRequest = new RequestFactory().merge({ url: `/subscribe/issues?${query}` }).create()
+    const issueContext = new HttpContextFactory().merge({ request: issueRequest }).create()
+    const issues = await controller.issues(issueContext)
+    assert.equal(issues.code, 200)
     assert.sameMembers(issues.data?.map(({ name }) => name) ?? [], ['Ready', 'Blocked'])
     assert.isTrue(issues.data?.find(({ name }) => name === 'Blocked')?.blocked)
     const response = await controller.repair(request({ ...values, chapters: ['Blocked'] }))
@@ -71,7 +77,7 @@ test('subscription dashboard displays the three sources and queues only the sele
         { page: '002.jpg', chapter: 'Combined last', file: '002.jpg' },
       ] },
     }, { website: 'toomics-tc' })
-    const combined = await controller.issues(request(values))
+    const combined = await controller.issues(issueContext)
     assert.sameMembers(combined.data?.find(({ name }) => name === 'Combined first')?.related ?? [], ['Combined first', 'Combined last'])
     assert.equal((await controller.repair(request({ ...values, chapters: ['Combined first'] }))).code, 400)
 
@@ -97,7 +103,7 @@ test('subscription dashboard displays the three sources and queues only the sele
     assert.deepEqual(result, { code: 200, data: { cleared: 1, remaining: 3 } })
     assert.deepEqual(fs.readFileSync(image), originalImage)
     assert.deepEqual(fs.readFileSync(zip), originalZip)
-    assert.sameMembers((await controller.issues(request(values))).data!.map(({ name }) => name),
+    assert.sameMembers((await controller.issues(issueContext)).data!.map(({ name }) => name),
       ['Ready', 'Blocked', 'Combined last'])
     const updated = await controller.dashboard(request({ site: 'toomics', mode: 'issues', keyword: title }))
     assert.equal(updated.data?.books[0].issueCount, 3)
